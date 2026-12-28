@@ -1,151 +1,276 @@
-# Endministator
+[English](README.md) | [Русский](README.ru.md)
 
-Агент мониторинга и диагностики инфраструктуры поверх Grafana, VictoriaMetrics/Prometheus, Loki, Tempo, Pyroscope и Flux/Helm.
+# deploy-watcher (`endministator`)
 
-Подробная архитектура: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Autonomous monitoring agent (CLI + daemon + Telegram bot) built in Go for Kubernetes, Flux GitOps, and Grafana observability stacks (VictoriaMetrics/Prometheus, Loki, Tempo, Pyroscope). Designed for SRE, platform, and backend engineers who need correlated failure detection, GitOps drift and post-deploy regression checks, and alert routing with explicit unknowns instead of silent false-OK states.
 
-## Документация
+> **Naming note:** the Go module and repository are named `deploy-watcher`, while the CLI binary, entrypoint directory (`cmd/endministator`), and default state filename (`.endministator-state.json`) currently use `endministator`.
 
-| Документ | О чём |
+---
+
+## Documentation
+
+| Document | Contents |
 |---|---|
-| [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) | Как устроен конвейер, режимы запуска, детекторы, трекер релизов, борд и дайджесты |
-| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Как подключать Grafana, VM/Prometheus, Loki, Tempo, Pyroscope, GitOps, Helm/OCI, OpenRouter, Telegram, `tgproxy` и Webhook |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Архитектурная схема, модель данных и правила детекции |
-| [`docs/PROVIDERS_DESIGN.md`](docs/PROVIDERS_DESIGN.md) | Проект прослойки провайдеров/адаптеров и реестра внешних драйверов (Proposed) |
+| [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) | Execution modes, `Engine.RunOnce` pipeline, detectors, release tracker, board, and digests |
+| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Connection guides for Grafana, telemetry backends, GitOps, Helm/OCI, OpenRouter, Telegram, `tgproxy`, and webhooks |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Architecture diagram, data model, and detection rules |
+| [`docs/PROVIDERS_DESIGN.md`](docs/PROVIDERS_DESIGN.md) | Proposed provider/adapter layer and external driver registry design (not yet implemented) |
 
-## Реализовано сейчас
+---
 
-1. **Актуальность Helm-чартов и GitOps (`helm`)**:
-   - Анализ `gotk_resource_info` (HelmRelease, HelmChart, HelmRepository, GitRepository, OCIRepository, Kustomization).
-   - Проверка свежих версий чартов в upstream Helm `index.yaml` и OCI-реестрах (`/v2/.../tags/list` с Bearer auth), с учётом закреплённых версий (`pinned_charts`, например `kube-state-metrics`).
-   - Консолидация общих чартов (например, общий чарт `service` у десятков сервисов).
-   - Проверка слепых зон (`flux` работает, но нет `gotk_resource_info`), `workqueue_depth`, расхождений `dev` vs `production` и сверка с локальным GitOps-репозиторием (`--gitops-dir`).
-   - Обнаруженные источники разделены по `cluster/namespace/name`; `chart_source_namespace` или GitOps `sourceRef.namespace` разрешает межпространственные ссылки. Неоднозначный источник даёт ошибку, а не случайный выбор.
-   - GitOps-версии сравниваются как SemVer-ограничения (`4.0.x`, `~1.2`, `>=1.0 <2.0`). Неполный OCI-каталог после пяти страниц считается ошибкой.
-   - Сверка GitOps идёт с checkout: ручной `helm.gitops_repo_path` агент не обновляет; управляемый клон (`helm.gitops_repo_url` + `gitops_repo_dir`, по умолчанию `~/.cache/endministator/gitops`, + `gitops_repo_ref`) агент клонирует сам и **перед каждым сканом** делает `fetch` и `reset --hard` на выбранный ref. Ошибка sync возвращается как watcher error, и drift в этом проходе не заявляется.
-   - Автоматическое обогащение неготовых Flux-ресурсов ошибками из Loki (`namespace="flux-system"`).
-   - Классификация неготовности по тексту ошибки: `ready=False` с `InProgress`/раскаткой или без логов уходит как warning с удержанием `helm.not_ready_for` (по умолчанию 10m), явные ошибки (`401/403`, `connection refused`, `not found`, `status: 'False'`) — critical сразу; непрерывная неготовность дольше `helm.escalate_after` (по умолчанию 30m) эскалируется в critical.
-   - Kustomization, чей health check лишь ждёт неготовые Flux-источники (`timeout waiting for: [HelmRepository/...]`), коррелируется под инцидент источника, а не шлёт отдельный critical.
-   - `helm.severity_overrides` переклассифицирует неготовые объекты по кластеру/namespace/kind (например, dev вне namespace `apps` → warning с `hold_for`).
-2. **Деградация инфраструктуры и сервисов (`degradation`)**:
-   - Узлы (`NotReady`, CPU, Memory, Disk с настраиваемыми исключениями `degradation.node_disk_ignore`, Conntrack), поды (`OOMKilled`, `CrashLoopBackOff`/`ImagePullBackOff`, `Pending`, нехватка реплик, CPU throttling, PVC).
-   - Стек мониторинга, Caddy upstreams, Kafka (брокеры, лидеры партиций, растущий лаг, `kafkax_consumer_partition_stalled > 0` — партиция стоит на битой записи), MySQL (доступность, репликация). Недоступность scrape target (`up=0`) требуется непрерывно `degradation.sustain_for` (5m): один неудачный скрап не поднимает critical.
-   - RED-деградация сервисов (gRPC error rate, p95 > threshold или > 3x от суточной медианы, HTTP 5xx) с обогащением трейсами Tempo и горячими функциями Pyroscope.
-3. **Резкие вспышки ошибок соединений (`connections`)**:
-   - Статистический анализ временных рядов (`QueryRange`: настраиваемый baseline по умолчанию 1h vs окно 10m через Median + MAD Modified Z-score, ratio и zero-to-burst, подавляющий постоянный фоновый шум вроде ровных `0.2 pkt/s` дропов Calico). Стоимость запросов ограничена `connections.max_baseline_points` (по умолчанию 60 шагов на сигнал): широкое окно автоматически опрашивается более крупным шагом, чтобы не перегружать VictoriaMetrics. Сигнал, чей range-запрос упал, пропускается на `connections.query_backoff` (10m); HTTP-клиент не повторяет 5xx, чтобы не дублировать уже выполняющийся тяжёлый запрос.
-   - Ядро/сеть (`ListenDrops`, `ListenOverflows`, `TCPSynRetrans`, `TCPTimeouts`, `Tcp_OutRsts`, `Tcp_InErrs`, `conntrack`, дропы контейнеров), gRPC (`UNAVAILABLE`/`DEADLINE_EXCEEDED`), Kafka (`connect` errors; `read`/`write` errors остаются info-сигналом и не пейджат), пулы БД (`db_pool_wait_count_total`, `db_sql_connection_wait_total`, `go_sql_wait_count_total`, `mysql` aborted/connection errors), Caddy 502–504, `vm_promscrape` dial errors, SMTP dial errors.
-   - Атрибуция всплесков: серии без label `cluster` пропускаются (нечем подтвердить workload), в текст находки добавляются `namespace`/`pod`/`instance`/`host` серии — один и тот же `job` живёт в нескольких кластерах (dev/staging/production), поэтому kafka/gRPC сигналы агрегируются по поду (`instance`).
-   - Корневая причина `kafka:<host>` приписывается только шторму из ≥3 сервисов в кластере, для которого задан `connections.kafka_broker_hosts` (и сливается с брокерной находкой degradation); одиночный клиентский всплеск остаётся самостоятельным инцидентом без отсылки к брокеру.
-   - Вспышки connection-ошибок в логах Loki с выводом реальных строк.
-4. **Корреляция инцидентов, дедупликация и оповещения**:
-   - Группировка симптомов под первопричину при достоверной идентификации источника. Ошибки соединений в логах без namespace/name источника не привязываются к произвольному HelmRepository.
-   - Cooldown отсчитывается от успешной доставки отдельно для webhook, Telegram-топиков и Grafana annotations. Ошибка доставки повторяется на следующем скане, не подавляя другие каналы. Неизменившаяся активная авария напоминается не чаще cooldown (по умолчанию 1h); это намеренное напоминание, а не новая авария.
-   - Всплеск однотипных Flux-объектов (`Kustomization`, `HelmRelease`) в одном кластере отправляется одним сообщением с полным перечнем объектов и их `ready`. Совпадение `lastApplied` не выдаётся за общую причину или плохой коммит.
-   - Плановые находки (устаревшие чарты, расхождение `pinned_charts`, GitOps-drift) по умолчанию видны только в отчёте; push включается явно через `notify.include_maintenance: true`. Неготовность Flux и другие отказы обслуживания остаются аварийными.
-   - Кратковременные `Pending`, нехватка реплик, CPU-throttling и Flux `Unknown` должны наблюдаться непрерывно `degradation.sustain_for` / `helm.unknown_for`; critical и подтверждённые отказы не задерживаются. Неполный скан прерывает накопление удержания.
-   - Подтверждённое восстановление завершает инцидент; повторная авария и повторная эскалация уведомляются сразу. Неполный скан не доказывает восстановление.
-5. **OpenRouter AI Root Cause Analysis (`openrouter`)**:
-   - Интеграция через официальный `github.com/OpenRouterTeam/go-sdk`.
-   - Настраиваемый `base_url` (по умолчанию `https://openrouter.ai/api/v1` или локальный/внутренний прокси).
-   - Дефолтная модель: `openrouter/free` (бесплатный роутер OpenRouter; можно переключить на `deepseek/deepseek-v4-flash` или любую другую модель через `--openrouter-model`).
-   - Явное включение через `openrouter.enabled: true` или `--openrouter-api-key`. Наличие `OPENROUTER_API_KEY` само по себе не переопределяет `enabled: false`.
-   - По умолчанию `Evidence.Samples` и их известные копии в сводках не передаются модели. Экспорт требует `openrouter.include_evidence_samples: true`; для текстов ошибок Loki в периодической сводке есть отдельный opt-in `digest.include_log_samples`. Перед отправкой контекст очищается от распространённых credentials/PII. Regex-очистка не гарантирует удаления всех чувствительных данных: проверяйте политику провайдера и содержимое экспортируемого контекста.
-   - При распознавании телефонов требуются международный префикс `+` или скобки вокруг кода: даты, timestamps и обычные числовые идентификаторы не удаляются как номера телефонов.
-   - Анализ выполняется только по инцидентам, реально ожидающим отправки в конкретный получатель; для разных Telegram-топиков контекст не смешивается. В отчёте по команде остаётся полный срез.
-   - Автоматический анализ сформированных инцидентов (`warning`/`critical`) даёт гипотезу RCA, а не гарантированно установленную причину. Модель обязана отделять наблюдаемые факты от гипотез: общая ревизия Flux не доказывает плохой коммит, а имя ресурса `auth` не доказывает сбой авторизации.
-   - Заголовок `HTTP-Referer` для OpenRouter настраивается через `openrouter.http_referer`.
-6. **Telegram-бот и push-уведомления (`telegram`)**:
-   - Прямой Bot API (с поддержкой кастомного `api_url` / `TELEGRAM_API_URL`) и совместимость с `tgproxy` (`POST /alert`, `X-BOT-TOKEN`, `X-CHAT-ID`, `X-THREAD-ID`).
-   - Маршрутизация push-уведомлений по топикам супергруппы (`thread_ids`: `helm` → `101`, `degradation` → `102`, `connection` → `103`) с HTML-разбивкой по видимым символам (≤ 3800 UTF-16) и лимиту сущностей Telegram.
-   - Дайджесты отправляются одним rich-сообщением (`sendRichMessage`, до 32768 символов, `telegram.rich_messages: true` по умолчанию) вместо нарезки на «продолжение N/M»; если Bot API метод не знает (404) или tgproxy — автоматический откат на классический chunked `sendMessage`.
-   - Деплой-борд (`deployments`, по умолчанию выключен): одно **закреплённое** сообщение, которое редактируется на месте каждые `deployments.interval` (2m). Показывает только helm/deployment/pod/container-находки по кластерам, с метками `maintenance`; message_id хранится в `deployments.state_file`; перед обновлением борд проверяет `getChat.pinned_message`, при снятом закрепе перепинивает существующее сообщение, а удалённое — пересоздаёт и закрепляет заново. PVC, ноды, Kafka и MySQL в борд не входят.
-   - Периодическая сводка (`digest`, по умолчанию выключена): раз в `digest.interval` (1h) отправляет **отдельное rich-сообщение на каждый кластер** из `digest.clusters` (по умолчанию `agent.clusters`, то есть production и dev раздельно). В сообщение входят только инциденты/проверки этого кластера, агрегат `level=error` из Loki по тому же кластеру за `digest.lookback`, топ namespace/service и кнопки ack/silence. При включённом OpenRouter добавляется AI-разбор; `digest.include_log_samples: true` показывает в сообщении последние строки ошибок и передаёт их модели (best-effort redaction). Сбой Loki отображается как неизвестность, а не как отсутствие ошибок; первая сводка уходит через один интервал после старта (частые рестарты не множат тяжёлые Loki-запросы).
-   - Inline-кнопки под каждым алертом (в watch-контуре бота): `✅ Ack` выключает напоминания до эскалации/повторения инцидента, `🔕 1ч/4ч/24ч` глушит его до срока независимо от эскалации; состояние хранится в state-файле (`acked_revision`, `silenced_until`), нажатая строка кнопок удаляется из сообщения. Callback'и принимаются только из разрешённых чатов.
-   - Интерактивный бот (`bot`): `/check`, `/helm`, `/degradation`, `/connections`, `/applications`, `/status`, `/releases`, `/ask <вопрос>` (через OpenRouter по живому срезу) + опциональный фоновый `watch` (`--watch`).
-   - Команды доступны только разрешённым чатам: нужен `allowed_chat_ids`, числовой `chat_id` либо явный `allow_all_chats: true`. Без политики доступа бот отказывается запускаться.
-   - Четыре обработчика и очередь из 16 команд; переполнение получает отказ, при остановке очередь не выполняется.
-7. **Прикладные ошибки (`applications`)**:
-   - Явный список `cluster/namespace/service`; ERROR/FATAL/PANIC в Loki без учёта регистра, без фильтра по слову `error` и без общего исключения `context`.
-   - Устойчивые семейства ошибок: метод, нормализованный маршрут, статус/класс; query strings, pod, trace_id, timestamps и переменные ID не входят в fingerprint. Сырые сообщения/тела запросов не экспортируются: диагностика строится из ограниченного набора полей или непрозрачного хэша.
-   - Новый тип — warning; известный — warning после `min_count` в окне и выдержки `for`, иначе info. Порог работает и для постоянной ошибки без всплеска. Исключения — точный `error_type` внутри одного сервиса с обязательной причиной.
-   - `checks` в JSON и отчётах явно показывают `healthy/firing/unknown` и `shadow`. Пустая выборка ошибок считается здоровой только при выполнении независимого контракта телеметрии. Потеря источника/неполная выборка не закрывает инцидент.
-   - По умолчанию проверка выключена; оба примера конфигурации включают shadow-пилот `api-gateway` и `notifier`. Shadow не отправляет находки/ошибки проверки в push, annotations или LLM, включая `/ask`; интерактивный `/applications` показывает их пользователю.
-8. **Настройка GitOps и новых параметров**:
-   - `degradation.node_disk_ignore` — список исключений `(instance, mountpoint_regex)` из проверок заполнения дисков.
-   - `connections.kafka_broker_hosts` — карта `cluster -> broker host` для схлопывания штормов Kafka в `kafka:<host>`.
-   - `releases.default_apps_namespace` — namespace по умолчанию для манифестов в `apps/` без `metadata.namespace` (по умолчанию `"default"`).
-   - `openrouter.http_referer` — значение заголовка `HTTP-Referer` для OpenRouter.
+## Key Features
 
+Confirmed in the current codebase and [`config.example.yaml`](config.example.yaml):
 
-## Запуск
+- **Helm & Flux GitOps monitoring** (`internal/detect/infra/helm.go`):
+  - Monitors `gotk_resource_info` for `HelmRelease`, `HelmChart`, `HelmRepository`, `GitRepository`, `OCIRepository`, and `Kustomization`.
+  - Enriches `ready=False` objects with Loki logs from `namespace="flux-system"`: transient rollouts (`InProgress`) or missing logs are held as warnings for `helm.not_ready_for`, explicit errors fail as `critical` immediately, continuous failures escalate after `helm.escalate_after`, and `Unknown` waits for `helm.unknown_for`.
+  - Supports `helm.severity_overrides` (first match by `cluster`, `namespaces` with `!exclude`, and `kinds`), `workqueue_depth` and blind-spot checks, cross-cluster chart comparison (`compare_clusters`), and `pinned_charts`.
+  - Checks upstream chart freshness via Helm `index.yaml` and OCI `/v2/<repo>/tags/list` (Bearer auth, capped at 5 pagination pages).
+  - Detects GitOps drift against either a read-only checkout (`helm.gitops_repo_path`) or an agent-managed clone (`helm.gitops_repo_url`, synced with `fetch --prune` + `reset --hard` or `pull --ff-only` before each scan).
+- **Infrastructure & service degradation** (`internal/detect/infra/degradation.go`):
+  - Nodes (`NotReady`, CPU, memory, disk with configurable `degradation.node_disk_ignore`, conntrack), pods/workloads (`OOMKilled`, `CrashLoopBackOff`/`ImagePullBackOff`/`CreateContainer*`, `Pending`/`Unknown`, missing Deployment replicas, CPU throttling, PVC usage).
+  - Scrape targets (`max_over_time(up[<sustain_for>]) == 0`), Caddy upstreams, Kafka (brokers, leaderless partitions, growing consumer lag, `kafkax_consumer_partition_stalled`), and MySQL (availability and replication).
+  - RED checks for gRPC error rate / p95 (absolute threshold or ratio over 24h median) and HTTP 5xx, with optional Tempo trace and Pyroscope profile enrichment.
+  - Per-rule delivery routing via `degradation.default_rule_mode` and `degradation.rule_modes` (`realtime` | `digest` | `off`).
+- **Connection error spike detection** (`internal/detect/infra/connections.go`, `internal/anomaly`):
+  - Median + MAD Modified Z-score, burst ratio, min floor, and zero-to-burst detection over `QueryRange` for TCP/netstat/conntrack/container drops, gRPC `UNAVAILABLE`/`DEADLINE_EXCEEDED`, Kafka, DB/SQL/MySQL pools, Caddy 502–504, VictoriaMetrics scrape errors, and SMTP dial errors.
+  - Query cost and correctness guards: `max_baseline_points`, `query_backoff`, no HTTP retry on `5xx`, and `liveness_window` to ignore extrapolated `rate()` from dead series.
+  - Drops series without a `cluster` label, attaches workload identity labels, correlates ≥3-service Kafka storms into `kafka:<host>` via `connections.kafka_broker_hosts`, detects Loki connection-error bursts across `connections.loki_namespaces`, and supports `enrichment` mode.
+- **Opt-in application error monitoring** (`internal/detect/applications`):
+  - Explicit `(cluster, namespace, service)` scopes with case-insensitive `ERROR|FATAL|PANIC` Loki queries (`max_entries + 1` truncation check).
+  - Groups errors into stable families (method, normalized route, status/class) with best-effort redaction; excludes raw payloads and variable IDs.
+  - Requires independent Unix-timestamp telemetry checks (`telemetry[].query`) to report `healthy`; missing/stale/invalid timestamps yield `unknown`.
+  - Runs in `shadow: true` by default (visible in reports and `/applications`, excluded from push notifications, Grafana annotations, and LLM calls).
+- **GitOps release tracker & PostPushDiff** (`internal/releases`):
+  - Watches new commits in the GitOps repository (`apps/`, `infrastructure/`, `clusters/`), uses `releases.default_apps_namespace` when `metadata.namespace` is omitted under `apps/`, and reads optional `Flux-Env`, `Triggered-By`, and `Source` git trailers.
+  - Tracks Flux rollout status via `gotk_resource_info` and `git merge-base --is-ancestor`, sending failure/timeout alerts after `releases.apply_timeout`.
+  - Compares baseline vs. post-deploy windows at `fast_check_at` and `full_check_at` (pod restarts/OOM/waiting reasons, Loki error families, gRPC error rate/p95, memory growth, Tempo traces, Pyroscope hotspots, and connection enrichment).
+- **Correlation, state v2 & delivery** (`internal/correlator`, `internal/engine`, `internal/notify`, `internal/board`, `internal/digest`, `internal/bot`):
+  - Root-cause grouping (`RootCauseKey` / `AffectedByKey`), incomplete-scan safety (errors become `observability` incidents and never mark absent incidents recovered), atomic `0600` state file (`version`, `records`, `application_families`), and independent per-destination cooldown.
+  - Outputs to stdout (`text`/`markdown`/`json`), Grafana annotations, generic webhooks, Telegram Bot API (topic routing via `thread_ids`, `sendRichMessage` with chunked HTML fallback, interactive bot commands, `ack`/`1h`/`4h`/`24h` inline buttons, pinned deploy board, hourly per-cluster digest, weekly Helm/OCI digest), and `tgproxy` relay.
+  - Bot access control fails closed unless `allowed_chat_ids`, a numeric `chat_id`, or `allow_all_chats: true` is set.
+- **Opt-in OpenRouter AI analysis** (`internal/clients/openrouter.go`):
+  - Requires explicit `openrouter.enabled: true` or `--openrouter-api-key` (setting `OPENROUTER_API_KEY` alone does not enable it).
+  - Supports custom `base_url`, `model`, and `http_referer`.
+  - Analyzes only the pending incident scope per destination; raw evidence/log samples require explicit opt-in (`openrouter.include_evidence_samples` / `digest.include_log_samples`) and go through best-effort regex redaction.
+
+---
+
+## Quick Start
+
+### Dependencies
+
+- Go `1.26.10` (from [`go.mod`](go.mod)).
+- `git` (required when `helm.gitops_repo_url` or `releases.enabled: true` is used).
+- `ssh` (required when cloning a GitOps repository over SSH).
+- Reachable Grafana URL (`grafana.url`) or direct VictoriaMetrics/Prometheus URL (`direct.victoriametrics_url`).
+
+### Install & Run
 
 ```bash
-cd endministator
+git clone https://github.com/FireAnomaly/deploy-watcher.git
+cd deploy-watcher
 cp config.example.yaml config.yaml
 export GRAFANA_TOKEN="glsa_..."
 
-# Однократная проверка всей инфраструктуры
-go run ./cmd/endministator check --config config.yaml --format text
+# Build binary
+go build -o endministator ./cmd/endministator
 
-# Точечные проверки
-go run ./cmd/endministator helm --config config.yaml --gitops-dir ../gitops
-go run ./cmd/endministator degradation --config config.yaml
-go run ./cmd/endministator connections --config config.yaml
-go run ./cmd/endministator applications --config config.example.yaml --format text
-go run ./cmd/endministator releases --config config.yaml
-
-# Непрерывный режим
-go run ./cmd/endministator watch --config config.yaml --interval 2m
+# One-shot check across enabled detectors
+./endministator check --config config.yaml --format text
 ```
 
-# Запуск с OpenRouter AI анализом инцидентов:
+Or run without building:
+
 ```bash
-# В config.yaml явно задайте openrouter.enabled: true
-export OPENROUTER_API_KEY="sk-or-v1-..."
-go run ./cmd/endministator check --config config.yaml --openrouter-model "openrouter/free"
-
-# С указанием кастомного base-url:
-go run ./cmd/endministator check --config config.yaml --openrouter-base-url "https://my-proxy/v1"
-
-# Запуск Telegram-бота (команды + фоновый мониторинг с уведомлениями в чат):
-export TELEGRAM_BOT_TOKEN="123456:ABC..."
-export TELEGRAM_CHAT_ID="-100..."
-go run ./cmd/endministator bot --config config.yaml --watch
-
-# Или разовый прогон с отправкой алертов в Telegram / tgproxy:
-go run ./cmd/endministator check --config config.yaml --notify
+go run ./cmd/endministator check --config config.yaml --format text
 ```
 
-## Результат проверки и доставка
+There is no `Makefile`, `Taskfile`, `Dockerfile`, or CI config in this repository (`[TODO]`).
 
-Ошибки источников создают инцидент категории `observability`; пустой результат при ошибке не означает исправную инфраструктуру.
-Коды завершения однократных команд:
+---
 
-| Код | Значение |
+## Configuration
+
+Copy [`config.example.yaml`](config.example.yaml) to `config.yaml`. YAML values support `${VAR}` and `${VAR:-default}` expansion when loaded via `config.Load`.
+
+Precedence order: **CLI flags → environment variables → YAML file → built-in defaults**. Secret fields from env vars only fill in when the corresponding YAML field is empty.
+
+### Environment Variables
+
+| Variable | Config field | Notes |
+|---|---|---|
+| `GRAFANA_URL` | `grafana.url` | Overrides YAML value when non-empty |
+| `GRAFANA_TOKEN` | `grafana.token` | Applied only if YAML value is empty |
+| `VICTORIAMETRICS_URL` | `direct.victoriametrics_url` | Bypasses Grafana proxy for metrics |
+| `LOKI_URL` | `direct.loki_url` | Bypasses Grafana proxy for logs |
+| `TEMPO_URL` | `direct.tempo_url` | Bypasses Grafana proxy for traces |
+| `PYROSCOPE_URL` | `direct.pyroscope_url` | Bypasses Grafana proxy for profiles |
+| `OPENROUTER_API_KEY` | `openrouter.api_key` | Does **not** enable OpenRouter on its own |
+| `OPENROUTER_BASE_URL` | `openrouter.base_url` | Custom OpenRouter-compatible endpoint |
+| `OPENROUTER_MODEL` | `openrouter.model` | Model ID |
+| `TELEGRAM_BOT_TOKEN` | `telegram.bot_token` | Applied only if YAML value is empty |
+| `TELEGRAM_API_URL` | `telegram.api_url` | Custom Bot API base URL |
+| `TELEGRAM_CHAT_ID` | `telegram.chat_id` | Applied only if YAML value is empty |
+| `TELEGRAM_THREAD_ID` | `telegram.thread_id` | Applied only if YAML value is empty |
+| `TGPROXY_URL` | `telegram.tgproxy_url` | Optional HTTP alert relay endpoint |
+| `GIT_SSH_COMMAND` | — | Used by `internal/clients/gitops.go`; defaults to `ssh -o BatchMode=yes` |
+| `OCI_REGISTRY_USER` / `OCI_REGISTRY_PASSWORD` | `helm.repositories[].username/password` | Expanded via `${...}` placeholders in [`config.example.yaml`](config.example.yaml) |
+| `ENDMINISTATOR_WEBHOOK_URL` | `notify.webhook_url` | Expanded via `${...}` placeholder in [`config.example.yaml`](config.example.yaml) |
+| `CONNECTIONS_COST_URL` | — | Test-only env var for `TestConnectionQueryCost` |
+
+### Selected Built-in Defaults
+
+From [`internal/config/config.go`](internal/config/config.go) and [`internal/config/applications.go`](internal/config/applications.go):
+
+| Field | Default |
 |---|---|
-| `0` | Проверка завершена без ошибок и находок выше выбранного `--fail-on` |
-| `1` | Warning при `--fail-on warning` |
-| `2` | Critical при соответствующем `--fail-on`, либо ошибка конфигурации/запуска |
-| `3` | Ошибка сбора, анализа, доставки или сохранения состояния — даже при `--fail-on none` |
+| `grafana.url` / `grafana.timeout` | `http://localhost:3000` / `20s` |
+| `grafana.datasources.*_uid` | `prometheus`, `loki`, `tempo`, `pyroscope` |
+| `agent.interval` / `agent.cooldown` | `2m` / `1h` |
+| `agent.clusters` / `agent.state_file` | `["production", "dev"]` / `.endministator-state.json` |
+| `helm.enabled` / `helm.check_upstream` | `true` / `true` |
+| `helm.upstream_digest_interval` | `168h` |
+| `helm.unknown_for` / `not_ready_for` / `escalate_after` | `5m` / `10m` / `30m` |
+| `degradation.lookback` / `sustain_for` | `24h` / `5m` |
+| `connections.baseline_window` / `current_window` / `step` | `1h` / `10m` / `5m` |
+| `connections.max_baseline_points` / `query_backoff` / `liveness_window` | `60` / `10m` / `2m` |
+| `connections.loki_namespaces` | `["default", "ingress-nginx", "flux-system"]` |
+| `applications.enabled` / `shadow` | `false` / `true` |
+| `applications.window` / `max_entries` / `history_retention` | `10m` / `1000` (max `4999`) / `168h` |
+| `releases.enabled` / `default_apps_namespace` | `false` / `"default"` |
+| `digest.enabled` / `interval` / `lookback` | `false` / `1h` / `1h` |
+| `deployments.enabled` / `interval` / `max_items` | `false` / `2m` / `20` |
+| `notify.stdout_format` / `include_maintenance` | `"text"` / `false` |
+| `openrouter.enabled` / `base_url` / `model` | `false` / `https://openrouter.ai/api/v1` / `openrouter/free` |
+| `openrouter.http_referer` | `https://github.com/FireAnomaly/deploy-watcher` |
+| `telegram.enabled` / `api_url` / `rich_messages` | `false` / `https://api.telegram.org` / `true` |
 
-Подтверждения доставки и история семейств сохраняются в `agent.state_file`; ошибка чтения состояния останавливает запуск. При включённом `applications` даже разовая команда без `--notify` сохраняет историю. Формат v2 содержит `version`, `records`, `application_families`; legacy-map мигрирует при сохранении без потери имеющихся подтверждений. Действительно старые записи без подтверждений по получателям доставляются повторно.
-Доставка не exactly-once: сбой между отправкой и сохранением либо частичная отправка многочастного сообщения может привести к дублю.
-Не запускайте несколько экземпляров с одним файлом состояния.
+See [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) for setup details and required metrics/labels.
 
-## Прикладной shadow-пилот
+---
 
-Скопируйте секцию `applications` из примера в свой конфиг, сохранив `shadow: true`. У `telemetry[].query` результат — Unix timestamp последнего наблюдения, а не значение счётчика. Проверяются все возвращённые значения: отсутствие, NaN/Inf, будущее или превышение `max_age` дают `unknown`.
+## Project Structure
 
-Для VictoriaMetrics сохраняйте timestamp исходного ряда: `timestamp(up{job="loki"}) and (up{job="loki"} == 1)`, не `timestamp(up{job="loki"} == 1)` — implicit subquery может изменить временную семантику. Пример проверяет sampled pipeline/receiver и наличие доступной реплики, но не гарантирует end-to-end доставку каждого лога или обработку бизнес-операций. Обычная тишина сервиса и ленивые счётчики не являются heartbeat.
+```text
+.
+├── cmd/endministator/        # CLI entrypoint (commands, flags, exit codes)
+├── config.example.yaml       # Complete annotated YAML configuration example
+├── docs/
+│   ├── ARCHITECTURE.md       # System diagram, data model, and detection rules
+│   ├── HOW_IT_WORKS.md       # Runtime pipeline, detectors, release tracker, board, digest
+│   ├── INTEGRATIONS.md       # Setup & HTTP/Git contracts for external dependencies
+│   └── PROVIDERS_DESIGN.md   # Proposed provider/adapter & external plugin design
+├── internal/
+│   ├── anomaly/              # Median/MAD Modified Z-score spike detection
+│   ├── board/                # Pinned Telegram deploy board with state persistence
+│   ├── bot/                  # Interactive Telegram bot, allowlist, ack/silence callbacks
+│   ├── clients/              # HTTP, Grafana, Prometheus/VM, Loki, Tempo, Pyroscope, Helm/OCI, GitOps, OpenRouter, Telegram
+│   ├── config/               # YAML loading, env expansion, defaults, and validation
+│   ├── correlator/           # Root-cause grouping and v2 state persistence
+│   ├── detect/               # Detector/Scanner abstractions and Arsenal wiring
+│   │   ├── applications/     # Opt-in application error detector and log family parser
+│   │   └── infra/            # Helm/Flux, degradation, and connection-spike detectors
+│   ├── digest/               # Per-cluster hourly digest and weekly Helm/OCI digest
+│   ├── engine/               # Control loop, BuildArsenal, cooldown, delivery, OpenRouter orchestration
+│   ├── model/                # Core Finding, Incident, Report, CheckStatus, WatcherError types
+│   ├── notify/               # Text/Markdown/JSON/Telegram HTML renderers and webhook dispatch
+│   ├── releases/             # GitOps commit extraction, apply tracking, PostPushDiff
+│   └── semver/               # SemVer parsing and constraint matching
+├── go.mod
+└── go.sum
+```
 
-`max_entries` ограничен 4999; запрос берёт ещё одну запись для обнаружения переполнения. Переполненное окно — `unknown`, без частичных семейств и без продвижения истории. Для replay уменьшайте окно. Выдержка порога сбрасывается после неполного скана, снижения счётчика или разрыва между наблюдениями более двух интервалов сканирования.
+---
 
-Сканы нескольких Engine в одном процессе при включённом пилоте сериализуют сохранение и перечитывают состояние; несколько процессов с общим state-файлом не поддерживаются. Неудачная доставка нового типа остаётся доступной для повторной отправки даже после того, как тип стал известным. Переключение из shadow само по себе не рассылает накопленный baseline.
+## Usage Examples
 
-До включения push нужны 72 часа shadow, разбор ложных срабатываний, проверка доставки в согласованный Telegram chat ID без топика и устранение дублей с Grafana. Порог в примере предварительный, не production SLO.
+### CLI Commands
 
-## Тесты
+```bash
+# All enabled watchers
+./endministator check --config config.yaml --format json --fail-on warning
+
+# Individual watchers
+./endministator helm --config config.yaml --gitops-dir ../gitops --no-upstream
+./endministator degradation --config config.yaml --clusters production,dev
+./endministator connections --config config.yaml
+./endministator applications --config config.example.yaml --format text
+
+# One step of the GitOps release tracker
+./endministator releases --config config.yaml
+
+# Continuous watch loop with notifications
+./endministator watch --config config.yaml --interval 2m --verbose
+
+# Interactive Telegram bot (plus optional background watch loop)
+./endministator bot --config config.yaml --watch
+
+# One-shot check with webhook / Telegram / Grafana annotation delivery
+./endministator check --config config.yaml --notify
+
+# Check with OpenRouter enabled via CLI flag
+./endministator check --config config.yaml \
+  --openrouter-api-key "$OPENROUTER_API_KEY" \
+  --openrouter-base-url "https://openrouter.ai/api/v1" \
+  --openrouter-model "openrouter/free"
+
+# Print version
+./endministator version
+```
+
+Other flags implemented in [`cmd/endministator/main.go`](cmd/endministator/main.go): `--tg-token`, `--tg-api-url`, `--tg-chat-id`, `--tg-thread-id`, `--tgproxy-url`.
+
+One-shot exit codes:
+- `0`: completed with no errors and no findings at or above `--fail-on`.
+- `1`: `warning` found with `--fail-on warning`.
+- `2`: `critical` found (with `--fail-on critical` or `warning`), or config/CLI/init error.
+- `3`: collection, analysis, delivery, or state-save error (even with `--fail-on none`).
+
+### Telegram Bot Commands
+
+`/check`, `/helm`, `/degradation`, `/connections`, `/applications`, `/status`, `/releases`, `/ask <question>`, `/help`.
+
+### API / Integrations
+
+- **Inbound HTTP API**: none exists in this repository (`[TODO]`).
+- **Public Go library (`pkg/`)**: none exists yet; all packages are under `internal/` (`[TODO]`, see [`docs/PROVIDERS_DESIGN.md`](docs/PROVIDERS_DESIGN.md)).
+- **Outgoing Webhook (`notify.webhook_url`)**: `POST` JSON payload with `status`, `source`, `title`, `message`, `alerts`, and `incidents`, plus optional `X-THREAD-ID`, `X-CHAT-ID`, and `X-BOT-TOKEN` headers.
+- **Outgoing `tgproxy` relay (`telegram.tgproxy_url`)**: `POST` JSON `{"message": "<html>"}` with `X-BOT-TOKEN`, `X-CHAT-ID`, and optional `X-THREAD-ID` headers. Full schemas are documented in [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md).
+
+---
+
+## Testing, Deployment, and License
+
+### Testing
 
 ```bash
 go test ./...
+go test -race ./...
 ```
+
+Optional live query-cost check against a seeded VictoriaMetrics instance:
+
+```bash
+CONNECTIONS_COST_URL=http://127.0.0.1:18428 go test ./internal/detect/infra -run QueryCost -v
+```
+
+### Deployment
+
+`[TODO]` — No `Dockerfile`, Kubernetes/Helm manifests, systemd unit, `Makefile`/`Taskfile`, or CI workflow exists in this repository yet. Build a standalone binary with `go build -o endministator ./cmd/endministator` and run it with `watch` or `bot`.
+
+### License
+
+`[TODO]` — No `LICENSE` file exists in this repository yet.
+
+---
+
+## Open Questions / `[TODO]`
+
+- `[TODO]` Add a `LICENSE` file.
+- `[TODO]` Decide whether to unify the binary/CLI/env naming (`endministator`) with the repository/module name (`deploy-watcher`).
+- `[TODO]` Add deployment artifacts (`Dockerfile`, Helm chart or manifests, systemd unit) and CI workflows (tests, lint, build).
+- `[TODO]` Add `AGENTS.md` / `CONTRIBUTING.md` and `Makefile` or `Taskfile` if desired.
+- `[TODO]` Implement the public `pkg/` provider/adapter layer proposed in [`docs/PROVIDERS_DESIGN.md`](docs/PROVIDERS_DESIGN.md) if external plugins/SDK usage is needed.
