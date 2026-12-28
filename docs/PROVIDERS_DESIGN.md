@@ -1,47 +1,49 @@
-# Дизайн прослойки провайдеров и адаптеров
+[English](PROVIDERS_DESIGN.md) | [Русский](PROVIDERS_DESIGN.ru.md)
 
-> **Статус: Proposed / Design Doc.** Описанная ниже архитектура спроектирована, но **ещё не реализована в коде**. Текущая схема работы описана в [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) и [`INTEGRATIONS.md`](INTEGRATIONS.md).
+# Provider & Adapter Layer Design
 
----
-
-## 1. Зачем нужна отдельная прослойка
-
-Сейчас ядро жёстко связано с конкретными клиентами:
-
-- `internal/detect.Arsenal` хранит указатели на конкретные структуры (`*clients.PrometheusClient`, `*clients.LokiClient`, `*clients.TempoClient`, `*clients.PyroscopeClient`, `*clients.GrafanaClient`, `*clients.HelmClient`, `*clients.OpenRouterClient`, `*clients.TelegramClient`).
-- Инициализация всех клиентов зашита в `internal/engine.BuildArsenal(cfg)`.
-- Пакеты `internal/detect/infra/helm.go` и `internal/releases/` напрямую вызывают пакетные функции `clients.SyncGitOpsRepo`, `clients.SyncGitOpsRepoLocked`, `clients.LockGitOpsRepo`, `clients.ScanGitOpsRepo`, `clients.GitHeadSHA`, `clients.GitCommitsBetween`, `clients.GitIsAncestor`, `clients.GitShowFile`.
-- Внешний Go-модуль не может импортировать `internal/`, поэтому подключить собственные драйверы (например, ClickHouse, Elastic, ArgoCD, Ollama, корпоративный Git-API) без форка ядра сейчас невозможно.
+> **Status: Proposed / Design Doc.** The architecture below is designed but **not yet implemented in code**. Current runtime behavior is documented in [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) and [`INTEGRATIONS.md`](INTEGRATIONS.md).
 
 ---
 
-## 2. Целевая структура пакетов
+## 1. Motivation
+
+Currently the core is coupled directly to concrete client implementations:
+
+- `internal/detect.Arsenal` holds pointers to concrete structs (`*clients.PrometheusClient`, `*clients.LokiClient`, `*clients.TempoClient`, `*clients.PyroscopeClient`, `*clients.GrafanaClient`, `*clients.HelmClient`, `*clients.OpenRouterClient`, `*clients.TelegramClient`).
+- Client wiring is hardcoded in `internal/engine.BuildArsenal(cfg)`.
+- `internal/detect/infra/helm.go` and `internal/releases/` call package-level functions directly (`clients.SyncGitOpsRepo`, `clients.SyncGitOpsRepoLocked`, `clients.LockGitOpsRepo`, `clients.ScanGitOpsRepo`, `clients.GitHeadSHA`, `clients.GitCommitsBetween`, `clients.GitIsAncestor`, `clients.GitShowFile`).
+- External Go modules cannot import `internal/`, so custom drivers (e.g. ClickHouse, Elasticsearch, ArgoCD, Ollama, or internal Git APIs) cannot be plugged in without forking the repository.
+
+---
+
+## 2. Target Package Layout
 
 ```text
 pkg/
-  model/          # Публичные доменные модели: Finding, Incident, Report, Evidence, CheckStatus, WatcherError
-  provider/       # Публичные интерфейсы портов, DTO (VectorSample, LogEntry, TraceSummary, GitCommit...)
-                  # и Registry драйверов (по аналогии с database/sql / Caddy)
-  runner/         # Публичная точка входа Run(args []string, opts ...Option) — для сборки
-                  # кастомного бинарника с внешними плагинами без форка
+  model/          # Public domain models: Finding, Incident, Report, Evidence, CheckStatus, WatcherError
+  provider/       # Public port interfaces, DTOs (VectorSample, LogEntry, TraceSummary, GitCommit...)
+                  # and a driver Registry (similar to database/sql / Caddy)
+  runner/         # Public entrypoint Run(args []string, opts ...Option) to build custom binaries
+                  # with external plugins without forking
 
 internal/
-  clients/        # Существующие реализации (Prometheus/VM, Loki, Tempo, Pyroscope, Grafana, Helm/OCI, Git, OpenRouter, Telegram)
-  providers/      # Регистрация встроенных драйверов в Registry и BuildArsenal(cfg, reg)
-  detect/         # Arsenal держит интерфейсы из pkg/provider вместо *clients.*
-  releases/       # Работает через provider.GitOpsSource
-  digest/         # Работает через provider.LLMAnalyzer и provider.LogsSource
-  engine/         # Не конструирует клиентов сам; получает готовый Arsenal
-  bot/            # Работает через интерфейсы pkg/provider
+  clients/        # Existing implementations (Prometheus/VM, Loki, Tempo, Pyroscope, Grafana, Helm/OCI, Git, OpenRouter, Telegram)
+  providers/      # Built-in driver registration in Registry and BuildArsenal(cfg, reg)
+  detect/         # Arsenal holds pkg/provider interfaces instead of *clients.*
+  releases/       # Uses provider.GitOpsSource
+  digest/         # Uses provider.LLMAnalyzer and provider.LogsSource
+  engine/         # Receives a constructed Arsenal instead of building clients
+  bot/            # Uses pkg/provider interfaces
 ```
 
 ---
 
-## 3. Контракты портов (`pkg/provider`)
+## 3. Port Interfaces (`pkg/provider`)
 
-Минимальные интерфейсы, покрывающие реально используемые операции ядра:
+Minimal interfaces covering the operations actually used by the core:
 
-| Порт | Методы | Встроенный драйвер | Примеры будущих драйверов |
+| Port | Methods | Built-in driver | Example future drivers |
 |---|---|---|---|
 | `MetricsSource` | `QueryInstant`, `QueryRange`, `LabelValues`, `ExploreURL` | `prometheus` (Prometheus / VictoriaMetrics / Grafana Proxy) | `thanos`, `mimir`, `clickhouse`, `datadog` |
 | `LogsSource` | `QueryLogs`, `QueryMetricInstant`, `ExploreURL` | `loki` | `clickhouse`, `elasticsearch`, `opensearch` |
@@ -49,10 +51,10 @@ internal/
 | `ProfilesSource` | `QueryTopFunctions` | `pyroscope` | `parca` |
 | `ControlPlane` | `Health`, `ListDatasources`, `ListActiveAlerts`, `CreateAnnotation` | `grafana` | custom control plane |
 | `ChartRegistry` | `FetchHelmRepoCatalog`, `ListOCITags` | `helm` (HTTP `index.yaml` + OCI `/v2/`) | `harbor`, `artifactory` |
-| `GitOpsSource` | `Lock`, `Sync`, `Scan`, `HeadSHA`, `CommitsBetween`, `IsAncestor`, `ShowFile` | `git` (локальный/управляемый Flux checkout) | `argocd`, `github`, `gitlab` |
+| `GitOpsSource` | `Lock`, `Sync`, `Scan`, `HeadSHA`, `CommitsBetween`, `IsAncestor`, `ShowFile` | `git` (local/managed Flux checkout) | `argocd`, `github`, `gitlab` |
 | `LLMAnalyzer` | `Model`, `BaseURL`, `AnalyzeReport`, `AnalyzeIncident`, `AskQuestion`, `AnalyzeDigest` | `openrouter` | `openai`, `anthropic`, `ollama`, `vllm` |
 
-Опциональные lifecycle-интерфейсы (проверяются через type assertion):
+Optional lifecycle interfaces (checked via type assertion):
 
 ```go
 type Closer interface {
@@ -66,22 +68,22 @@ type HealthChecker interface {
 
 ---
 
-## 4. Реестр драйверов и подключение внешнего адаптера
+## 4. Driver Registry and External Adapters
 
-### Регистрация драйвера
+### Registering a Driver
 
-`pkg/provider` предоставляет `Registry` (и глобальный `DefaultRegistry`) с фабриками по каждому порту:
+`pkg/provider` exposes a `Registry` (and global `DefaultRegistry`) with per-port factory functions:
 
 ```go
 type DriverConfig struct {
     Name    string
     Timeout time.Duration
-    Options map[string]any // произвольные параметры из providers.<slot>.options
-    Core    CoreConfig     // базовые поля из grafana/direct/helm/openrouter
+    Options map[string]any // arbitrary settings from providers.<slot>.options
+    Core    CoreConfig     // baseline fields from grafana/direct/helm/openrouter
 }
 
 provider.RegisterLogs("clickhouse", func(cfg provider.DriverConfig) (provider.LogsSource, error) {
-    // инициализация клиента по cfg.Options
+    // initialize client from cfg.Options
     return &clickhouseLogs{...}, nil
 })
 
@@ -90,7 +92,7 @@ provider.RegisterLLM("ollama", func(cfg provider.DriverConfig) (provider.LLMAnal
 })
 ```
 
-### Подключение без форка ядра (отдельный бинарник)
+### Extending Without Forking (Custom Binary)
 
 ```go
 package main
@@ -108,13 +110,13 @@ func main() {
 }
 ```
 
-Поверх тех же интерфейсов в будущем можно добавить **out-of-process** прокси-драйвер (HTTP/gRPC), не меняя код детекторов и движка.
+An out-of-process HTTP/gRPC proxy driver can be layered on top of the same interfaces later without changing detectors or the engine.
 
 ---
 
-## 5. Конфигурация `providers:` (обратная совместимость)
+## 5. `providers:` Config Section (Backward Compatible)
 
-Новая секция полностью опциональна: если она не указана, автоматически подставляются встроенные драйверы со значениями из существующих секций `grafana`, `direct`, `helm`, `openrouter`.
+The new section is fully optional: when omitted, built-in drivers are wired automatically from the existing `grafana`, `direct`, `helm`, and `openrouter` sections.
 
 ```yaml
 providers:
@@ -122,7 +124,7 @@ providers:
     driver: "prometheus"   # default
     options: {}
   logs:
-    driver: "loki"         # напр. "clickhouse", "elasticsearch"
+    driver: "loki"         # e.g. "clickhouse", "elasticsearch"
     options: {}
   traces:
     driver: "tempo"
@@ -133,19 +135,19 @@ providers:
   chart_registry:
     driver: "helm"
   gitops:
-    driver: "git"          # напр. "argocd", "github"
+    driver: "git"          # e.g. "argocd", "github"
     options: {}
   llm:
-    driver: "openrouter"   # напр. "openai", "ollama"
+    driver: "openrouter"   # e.g. "openai", "ollama"
     options: {}
 ```
 
 ---
 
-## 6. Поэтапный план внедрения
+## 6. Rollout Plan
 
-1. **Этап 1 — Публичные контракты**: вынести `pkg/model` (type aliases в `internal/model` для мягкой миграции) и создать `pkg/provider` с интерфейсами, DTO и `Registry`.
-2. **Этап 2 — Регистрация встроенных драйверов**: создать `internal/providers`, перенести `BuildArsenal` из `internal/engine`, обернуть `internal/clients/gitops.go` и `ScanGitOpsRepo` в реализацию `GitOpsSource`.
-3. **Этап 3 — Перевод потребителей**: переключить `internal/detect`, `internal/releases`, `internal/digest`, `internal/engine`, `internal/bot` на интерфейсы `pkg/provider`.
-4. **Этап 4 — Конфиг и `pkg/runner`**: добавить парсинг и валидацию секции `providers:` в `internal/config`, вынести `run(args)` из `cmd/endministator/main.go` в `pkg/runner`.
-5. **Этап 5 — Тесты и примеры**: добавить fake-реализации для unit-тестов без `httptest` и пример внешнего драйвера.
+1. **Phase 1 — Public contracts**: extract `pkg/model` (keep type aliases in `internal/model` during migration) and create `pkg/provider` with interfaces, DTOs, and `Registry`.
+2. **Phase 2 — Built-in driver registration**: add `internal/providers`, move `BuildArsenal` out of `internal/engine`, and wrap `internal/clients/gitops.go` + `ScanGitOpsRepo` behind `GitOpsSource`.
+3. **Phase 3 — Migrate consumers**: switch `internal/detect`, `internal/releases`, `internal/digest`, `internal/engine`, and `internal/bot` to `pkg/provider` interfaces.
+4. **Phase 4 — Config & `pkg/runner`**: parse and validate `providers:` in `internal/config` and extract `run(args)` from `cmd/endministator/main.go` into `pkg/runner`.
+5. **Phase 5 — Tests & examples**: add fake implementations for unit tests without `httptest` and a reference external driver.

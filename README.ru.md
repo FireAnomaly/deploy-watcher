@@ -12,10 +12,10 @@
 
 | Документ | О чём |
 |---|---|
-| [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) | Режимы запуска, конвейер `Engine.RunOnce`, детекторы, трекер релизов, борд и дайджесты |
-| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Подключение Grafana, хранилищ телеметрии, GitOps, Helm/OCI, OpenRouter, Telegram, `tgproxy` и webhook |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Архитектурная схема, модель данных и правила детекции |
-| [`docs/PROVIDERS_DESIGN.md`](docs/PROVIDERS_DESIGN.md) | Проект прослойки провайдеров/адаптеров и реестра внешних драйверов (пока не реализован) |
+| [`docs/HOW_IT_WORKS.ru.md`](docs/HOW_IT_WORKS.ru.md) | Режимы запуска, конвейер `Engine.RunOnce`, детекторы, трекер релизов, борд и дайджесты |
+| [`docs/INTEGRATIONS.ru.md`](docs/INTEGRATIONS.ru.md) | Подключение Grafana, хранилищ телеметрии, GitOps, Helm/OCI, OpenRouter, Telegram, `tgproxy` и webhook |
+| [`docs/ARCHITECTURE.ru.md`](docs/ARCHITECTURE.ru.md) | Архитектурная схема, модель данных и правила детекции |
+| [`docs/PROVIDERS_DESIGN.ru.md`](docs/PROVIDERS_DESIGN.ru.md) | Проект прослойки провайдеров/адаптеров и реестра внешних драйверов (пока не реализован) |
 
 ---
 
@@ -148,7 +148,7 @@ go run ./cmd/endministator check --config config.yaml --format text
 | `openrouter.http_referer` | `https://github.com/FireAnomaly/deploy-watcher` |
 | `telegram.enabled` / `api_url` / `rich_messages` | `false` / `https://api.telegram.org` / `true` |
 
-Подробное описание подключений, протоколов и ожидаемых метрик: [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md).
+Подробное описание подключений, протоколов и ожидаемых метрик: [`docs/INTEGRATIONS.ru.md`](docs/INTEGRATIONS.ru.md).
 
 ---
 
@@ -236,9 +236,9 @@ go run ./cmd/endministator check --config config.yaml --format text
 ### API и внешние контракты
 
 - **Входящий HTTP API**: в репозитории отсутствует (`[TODO]`).
-- **Публичная Go-библиотека (`pkg/`)**: пока отсутствует, весь код лежит в `internal/` (`[TODO]`, см. [`docs/PROVIDERS_DESIGN.md`](docs/PROVIDERS_DESIGN.md)).
+- **Публичная Go-библиотека (`pkg/`)**: пока отсутствует, весь код лежит в `internal/` (`[TODO]`, см. [`docs/PROVIDERS_DESIGN.ru.md`](docs/PROVIDERS_DESIGN.ru.md)).
 - **Исходящий Webhook (`notify.webhook_url`)**: `POST` JSON (`status`, `source`, `title`, `message`, `alerts`, `incidents`) и опциональные заголовки `X-THREAD-ID`, `X-CHAT-ID`, `X-BOT-TOKEN`.
-- **Исходящий `tgproxy` (`telegram.tgproxy_url`)**: `POST` JSON `{"message": "<html>"}` с заголовками `X-BOT-TOKEN`, `X-CHAT-ID` и опциональным `X-THREAD-ID`. Подробные схемы — в [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md).
+- **Исходящий `tgproxy` (`telegram.tgproxy_url`)**: `POST` JSON `{"message": "<html>"}` с заголовками `X-BOT-TOKEN`, `X-CHAT-ID` и опциональным `X-THREAD-ID`. Подробные схемы — в [`docs/INTEGRATIONS.ru.md`](docs/INTEGRATIONS.ru.md).
 
 ---
 
@@ -273,4 +273,4 @@ CONNECTIONS_COST_URL=http://127.0.0.1:18428 go test ./internal/detect/infra -run
 - `[TODO]` Решить, нужно ли унифицировать имя бинарника/CLI/env (`endministator`) с именем репозитория и модуля (`deploy-watcher`).
 - `[TODO]` Добавить артефакты деплоя (`Dockerfile`, Helm-чарт или манифесты, systemd-юнит) и CI (тесты, линтер, сборка).
 - `[TODO]` При необходимости добавить `AGENTS.md` / `CONTRIBUTING.md` и `Makefile` или `Taskfile`.
-- `[TODO]` Реализовать публичную прослойку `pkg/` с реестром провайдеров из [`docs/PROVIDERS_DESIGN.md`](docs/PROVIDERS_DESIGN.md), если планируется подключение внешних плагинов.
+- `[TODO]` Реализовать публичную прослойку `pkg/` с реестром провайдеров из [`docs/PROVIDERS_DESIGN.ru.md`](docs/PROVIDERS_DESIGN.ru.md), если планируется подключение внешних плагинов.

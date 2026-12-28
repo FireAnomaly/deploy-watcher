@@ -1,25 +1,27 @@
-# Endministator — Архитектура автономного агента мониторинга Grafana
+[English](ARCHITECTURE.md) | [Русский](ARCHITECTURE.ru.md)
 
-> См. также: [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) (пошаговая работа подсистем), [`INTEGRATIONS.md`](INTEGRATIONS.md) (подключение внешних зависимостей), [`PROVIDERS_DESIGN.md`](PROVIDERS_DESIGN.md) (проект слоя адаптеров и реестра драйверов).
+# Endministator — Autonomous Grafana Monitoring Agent Architecture
 
-## 1. Цель и зона ответственности
+> See also: [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) (runtime walkthrough), [`INTEGRATIONS.md`](INTEGRATIONS.md) (external dependency setup), [`PROVIDERS_DESIGN.md`](PROVIDERS_DESIGN.md) (proposed adapter layer and driver registry).
 
-**Endministator** — автономный наблюдательный агент (control-loop service + CLI), который непрерывно анализирует весь стек наблюдаемости за Grafana и выявляет деградации, инфраструктурные расхождения, аномалии и всплески ошибок до или одновременно с эскалацией инцидентов, обогащая каждое срабатывание доказательной базой (RCA — Root Cause Analysis).
+## 1. Goal and Scope
 
-### Арсенал источников данных
+**Endministator** is an autonomous observability agent (control-loop service + CLI) that continuously inspects the observability stack behind Grafana to surface degradations, infrastructure drift, anomalies, and error bursts before or alongside alert escalations, enriching findings with supporting evidence (RCA — Root Cause Analysis).
 
-| Сигнал | Система | Назначение в агенте | Доступ |
+### Data Source Arsenal
+
+| Signal | System | Role in the Agent | Access |
 |---|---|---|---|
-| **Метрики** | VictoriaMetrics / Prometheus (`uid: prometheus`) | Instant/Range PromQL & MetricsQL: baseline vs current, MAD z-score, Flux/K8s/Node/RED/Pool/TCP | Grafana Proxy или прямой HTTP `:8428` |
-| **Логи** | Loki (`uid: loki`) | Ошибки Flux, connection-всплески, устойчивые семейства прикладных ошибок с безопасной диагностикой | Grafana Proxy или прямой HTTP `:3100` |
-| **Трейсы** | Tempo (`uid: tempo`) | Поиск ошибочных и медленных спанов, определение проблемного downstream-вызова при деградации latency | Grafana Proxy или прямой HTTP `:3200` |
-| **Профили** | Pyroscope (`uid: pyroscope`) | Сравнение профилей (`process_cpu`, `wall`, `goroutines`, `mutex:delay`, `inuse_space`) между окном деградации и baseline | Grafana Proxy или прямой HTTP `:4040` |
-| **Control Plane** | Grafana API | Проверка здоровья датасорсов, список firing/pending/error алертов, публикация аннотаций | HTTP API (`Bearer glsa_...`) |
-| **Helm / GitOps** | Helm `index.yaml`, OCI `/v2/` API, локальный/управляемый GitOps repo | Проверка актуальности версий чартов vs upstream и Git-манифестов против live `gotk_resource_info`; управляемый клон обновляется перед сканом | HTTPS / OCI Registry / FS / Git over SSH |
+| **Metrics** | VictoriaMetrics / Prometheus (`uid: prometheus`) | Instant/Range PromQL & MetricsQL: baseline vs. current, MAD z-score, Flux/K8s/Node/RED/Pool/TCP | Grafana Proxy or direct HTTP `:8428` |
+| **Logs** | Loki (`uid: loki`) | Flux errors, connection spikes, stable application error families with safe diagnostics | Grafana Proxy or direct HTTP `:3100` |
+| **Traces** | Tempo (`uid: tempo`) | Error and slow span search to pinpoint downstream latency/error sources | Grafana Proxy or direct HTTP `:3200` |
+| **Profiles** | Pyroscope (`uid: pyroscope`) | Profile comparisons (`process_cpu`, `wall`, `goroutines`, `mutex:delay`, `inuse_space`) | Grafana Proxy or direct HTTP `:4040` |
+| **Control Plane** | Grafana API | Datasource health checks, firing/pending/error alerts, annotation publishing | HTTP API (`Bearer glsa_...`) |
+| **Helm / GitOps** | Helm `index.yaml`, OCI `/v2/` API, local/managed GitOps repo | Upstream chart freshness and Git manifest drift vs. live `gotk_resource_info`; managed clone syncs before each scan | HTTPS / OCI Registry / FS / Git over SSH |
 
 ---
 
-## 2. Архитектурная схема
+## 2. Architecture Diagram
 
 ```mermaid
 flowchart TB
@@ -62,9 +64,9 @@ flowchart TB
 
 ---
 
-## 3. Модель данных и цикл работы
+## 3. Data Model and Runtime Loop
 
-### 3.1. Единый цикл анализа (`RunOnce`)
+### 3.1. Unified Scan Cycle (`RunOnce`)
 
 ```mermaid
 sequenceDiagram
@@ -87,7 +89,7 @@ sequenceDiagram
     end
     W-->>E: []Finding (evidence, metric/log samples, Grafana Explore URLs)
     E->>C: Correlate(findings)
-    Note over C: Группировка следствий к первопричине:<br/>напр. HelmRepo timeout -> HelmRelease NotReady<br/>или Kafka down -> connect errors
+    Note over C: Collapse downstream symptoms:<br/>e.g. HelmRepo timeout -> HelmRelease NotReady<br/>or Kafka down -> connect errors
     C-->>E: []Incident
     E->>S: Observe(incidents, successful watcher scopes)
     E->>S: Pending(destination, cooldown)
@@ -97,125 +99,125 @@ sequenceDiagram
     E->>S: Save observations and acknowledgements
 ```
 
-Состояние обнаружения отделено от подтверждений доставки. Webhook, каждый Telegram-топик и Grafana annotations имеют собственный cooldown; сбой одного получателя не подавляет повторы для него и не дублирует доставку успешным получателям.
-Переход `critical → warning → critical` создаёт новую ревизию для отправки. После подтверждённого восстановления повторное появление начинает новый жизненный цикл.
-Отсутствующие инциденты разрешаются только в выбранных кластерах и только после успешного скана соответствующего watcher: ошибка источника не доказывает восстановление.
-Ошибки watcher порождают отдельные `observability`-инциденты. Однократная команда при ошибках возвращает `3` независимо от фильтра severity; ошибки отправки annotations также входят в отчёт.
-Подтверждения записываются после отправки, поэтому при crash между отправкой и сохранением возможны дубли; exactly-once не гарантируется. Один state-файл предназначен для одного процесса.
-Для включённого прикладного watcher Observe/Save выполняются и без отправки: иначе разовые команды теряли бы историю типов. Несколько Engine бота внутри процесса сериализуют такие сканы и перечитывают состояние; это не межпроцессная блокировка.
+Detection state is separate from delivery acknowledgements. Webhook, each Telegram topic, and Grafana annotations each maintain their own cooldown; one destination failing does not suppress its own retries or duplicate delivery to healthy destinations.
+A `critical → warning → critical` transition creates a new revision for delivery. After a confirmed recovery, a recurrence starts a new lifecycle.
+Absent incidents resolve only within selected clusters and only after a successful scan by the owning watcher: a data-source error never proves recovery.
+Watcher errors emit separate `observability` incidents. One-shot commands exit with `3` on errors regardless of the severity filter; annotation delivery errors are included in the report.
+Acknowledgements are written after delivery, so a crash between sending and saving may duplicate a message; exactly-once delivery is not guaranteed. One state file is intended for a single process.
+When the application watcher is enabled, Observe/Save run even without `--notify` so one-shot commands do not lose family history. Multiple bot engines in the same process serialize those scans and reload state; this is not cross-process locking.
 
-### 3.2. Граница модуля обнаружения (`internal/detect`)
+### 3.2. Detection Boundary (`internal/detect`)
 
-Обнаружение отделено от реакции на него. Пакет `internal/detect` владеет интерфейсом `Detector`, арсеналом клиентов и `Scanner`: детекторы (`detect/infra`, `detect/applications`) запускаются конкурентно через `github.com/yaitoo/async`, а `Scanner.Notify` сообщает о наборе алертов сразу по завершении детектора. `ScanResult` агрегирует findings, ошибки, статусы проверок и список детекторов, завершившихся без ошибок. Корреляция, cooldown, состояние, LLM и отправка (webhook, Telegram, Grafana annotations) остаются в `internal/engine`: модуль обнаружения сам ничего не отправляет. Детектор, вернувший ошибку, не считается завершившим область — отсутствие findings в нём не доказывает восстановление.
+Detection is decoupled from reaction. `internal/detect` owns the `Detector` interface, client arsenal, and `Scanner`: detectors (`detect/infra`, `detect/applications`) execute concurrently via `github.com/yaitoo/async`, and `Scanner.Notify` reports settled detections as each detector finishes. `ScanResult` aggregates findings, errors, check statuses, and error-free detectors. Correlation, cooldown, state, LLM triage, and delivery (webhook, Telegram, Grafana annotations) stay in `internal/engine`: detectors never send notifications. A detector returning an error is not considered complete — absence of findings does not prove recovery.
 
-### 3.3. Принципы детекции без ложного шума
+### 3.3. Low-noise Detection Principles
 
-1. **Статистический контроль фонового шума в `connections`.**
-   В продакшене всегда есть фоновый шум (например, постоянные `0.2 pkt/s` дропы на Calico или фоновые TCP retransmits). Детектор вспышек (`internal/anomaly`) использует робастную статистику:
-   - Окно baseline (по умолчанию `[now-1h : now-10m]`) vs текущее окно (`[now-10m : now]`). Число шагов на сигнал ограничено `connections.max_baseline_points` (60): широкое окно автоматически опрашивается более крупным шагом. Это защита от перегрузки VictoriaMetrics дорогими range-запросами по `container_*` и node-сериям. Упавший сигнал не повторяется каждый скан: он удерживается `connections.query_backoff` (10m) и остаётся видимым как ошибка. HTTP-клиент не повторяет 5xx: 504 часто означает, что источник уже выполняет дорогой запрос, и немедленный повтор удваивает нагрузку.
-   - Оценка через **Median** и **MAD** (Median Absolute Deviation): $\text{Modified Z} = \frac{x_{\text{cur}} - \text{median}}{1.4826 \cdot \text{MAD}}$.
-   - **Минимальный порог шума (`MinFloor`)** + **Коэффициент всплеска (`Ratio = current / baseline`)** + специальный режим **Zero-to-Burst** (когда медиана равна 0, а текущее окно резко перешло порог событий).
-2. **Деградация относительно собственного 24h профиля.**
-   Для сервисов с низким абсолютным latency (например, норма p95 = 20ms, стало 600ms) сравнивается текущий p95 с `quantile_over_time(0.5, ...[1d:10m])`, с отсечкой по минимальному RPS (`> 0.05–0.1 req/s`).
-3. **Обогащение первопричиной в момент обнаружения.**
-   - Если `HelmRepository` или `HelmRelease` в `ready!="True"` — сразу подтягивается последняя ошибка из Loki `{cluster=..., namespace="flux-system", level="error"}` (вместо сухого «не Ready»).
-   - Если в кластере отсутствует `gotk_resource_info`, но есть `kube_deployment_created{namespace="flux-system"}` — репортится слепая зона мониторинга (`kube-state-metrics` не скрейпится или устарели GVK в `customResourceState`).
-4. **Кросс-сигнальная корреляция (`internal/correlator`).**
-   Раздельные алерты, имеющие общую причину (например, недоступность `app-charts` -> сбой `HelmChart` / `HelmRelease`; или падение брокера Kafka -> `messaging_kafka_connect_errors_count_total`), сводятся в один `Incident` с ранжированием `RootCause` и `Impacted`.
+1. **Statistical baseline control in `connections`**:
+   Production always carries background noise (e.g. steady `0.2 pkt/s` Calico drops or baseline TCP retransmits). `internal/anomaly` uses robust statistics:
+   - Baseline window (default `[now-1h : now-10m]`) vs. current window (`[now-10m : now]`). Steps per signal are capped by `connections.max_baseline_points` (60): wider windows automatically use coarser steps to protect VictoriaMetrics from expensive range scans over `container_*` and node series. Failing signals back off for `connections.query_backoff` (10m) while staying visible as errors. The HTTP client does not retry `5xx` responses: `504` often means the backend is still executing an expensive query, and immediate retries double the load.
+   - Scoring uses **Median** and **MAD** (Median Absolute Deviation): $\text{Modified Z} = \frac{x_{\text{cur}} - \text{median}}{1.4826 \cdot \text{MAD}}$.
+   - Combines **minimum noise floor (`MinFloor`)** + **burst ratio (`Ratio = current / baseline`)** + **Zero-to-Burst** handling (when the median is 0 and the current window crosses the floor).
+2. **Degradation against each service's 24h baseline**:
+   For low-latency services (e.g. normal p95 = 20ms jumping to 600ms), current p95 is compared to `quantile_over_time(0.5, ...[1d:10m])`, gated by minimum RPS (`> 0.05–0.1 req/s`).
+3. **Root-cause enrichment at detection time**:
+   - When `HelmRepository` or `HelmRelease` has `ready!="True"`, the latest error is pulled from Loki `{cluster=..., namespace="flux-system", level="error"}` rather than emitting a bare "not Ready".
+   - When `gotk_resource_info` is missing in a cluster that has `kube_deployment_created{namespace="flux-system"}`, a monitoring blind spot is reported (`kube-state-metrics` down or outdated GVKs in `customResourceState`).
+4. **Cross-signal correlation (`internal/correlator`)**:
+   Separate findings sharing a root cause (e.g. `app-charts` outage → `HelmChart`/`HelmRelease` failures; Kafka broker down → `messaging_kafka_connect_errors_count_total`) collapse into one `Incident` with `RootCause` and `Impacted`.
 
-### 3.4. Прикладной контракт наблюдения и shadow
+### 3.4. Application Observation Contract and Shadow Mode
 
-`applications` включается явно; примеры задают `production/apps/api-gateway` и `notifier`, окно 10m, history retention 7d, shadow=true. Каждый target имеет собственные `min_count`, `for`, независимые timestamp-запросы телеметрии и точечные исключения по нормализованному типу с причиной.
+`applications` is opt-in; examples configure `production/apps/api-gateway` and `notifier`, `10m` window, `7d` history retention, and `shadow: true`. Each target defines its own `min_count`, `for`, independent timestamp telemetry queries, and exact normalized-type exclusions with reasons.
 
-Новый тип вызывает warning; известный ниже устойчивого порога — info. Частота события хранится в Evidence, Occurrences инцидента по-прежнему считает сканы. При непрерывном превышении абсолютного порога выдерживается `for`; неизвестный/пропущенный скан сбрасывает выдержку, но не доказывает восстановление.
+New error types emit `warning`; known types below the sustained threshold emit `info`. Event counts live in `Evidence`, while incident `Occurrences` still count scans. Sustained threshold breaches respect `for`; unknown/skipped scans reset the hold timer without claiming recovery.
 
-Loki-запрос содержит точные cluster/namespace/service_name и регистронезависимый ERROR/FATAL/PANIC. Лимит+1 обнаруживает неполную выборку: для такого target возвращаются unknown и WatcherError, без частичных семейств и продвижения истории. Повреждённые Loki streams/timestamps и некорректные instant vector samples не превращаются в успешный пустой результат.
+Loki queries match exact `cluster`/`namespace`/`service_name` and case-insensitive `ERROR`/`FATAL`/`PANIC`. Requesting `max_entries + 1` detects incomplete windows: truncated targets return `unknown` and a `WatcherError` without partial families or advancing history. Malformed Loki streams/timestamps or instant vector samples never degrade into empty success results.
 
-Независимые PromQL/MetricsQL-запросы возвращают Unix timestamp последнего наблюдения. Отсутствие, NaN/Inf, будущее или устаревание любого результата дают unknown. В MetricsQL timestamp снимается до сравнения: `timestamp(series) and (series > 0)`, чтобы implicit subquery не подменил время исходного ряда. Пример удостоверяет только доступность sampled instrumentation/реплики, не бизнес-успех и не полноту каждого лога.
+Independent PromQL/MetricsQL checks return the Unix timestamp of the last observation. Missing, NaN/Inf, future, or stale values produce `unknown`. In MetricsQL, `timestamp()` is taken before filtering (`timestamp(series) and (series > 0)`) so implicit subqueries do not distort series time. Example queries attest sampled instrumentation/replicas, not business success or log completeness.
 
-Fingerprint исключает изменяемые идентификаторы, query strings, pod и trace_id. Диагностика реконструируется из ограниченных семантических полей; произвольное сообщение представлено непрозрачным хэшем. Сырые JSON/тела/query strings не отправляются и не сохраняются. Обычная regex-очистка остаётся best effort: PII, замаскированные под статический маршрут/имя класса, нельзя универсально распознать.
+Fingerprints exclude volatile IDs, query strings, pods, and `trace_id`. Diagnostics are reconstructed from bounded semantic fields; arbitrary messages become opaque hashes. Raw JSON bodies and query strings are neither stored nor exported. Regex redaction remains best effort: PII disguised as a static route or class name cannot be universally identified.
 
-State v2 хранит `records` с независимыми delivery acknowledgements и `application_families` с hash/scope/timing. Legacy-map мигрирует при явном Save, сохраняя acknowledgements. Запись атомарная, файл 0600; неизвестные версии/повреждения останавливают работу, а не сбрасывают историю.
+State v2 stores `records` with per-destination delivery acknowledgements and `application_families` with hash/scope/timing. Legacy maps migrate on save while preserving acknowledgements. Writes are atomic (`0600`); unknown versions or corruption halt execution rather than resetting history.
 
-Shadow исключается из webhook, Telegram-push, Grafana annotations и LLM (в том числе `/ask`), оставаясь видимым в интерактивных отчётах. Неудавшаяся отправка нового типа сохраняет warning для повторной доставки, даже если детектор уже знает тип; baseline, ни разу не отправлявшийся в shadow, при переключении не рассылается автоматически. Push допускается после отдельной приёмки пилота; существующие Grafana-правила на shadow-этапе не отключаются.
+Shadow targets are excluded from webhooks, Telegram push, Grafana annotations, and LLM calls (including `/ask`), while staying visible in interactive reports. A failed delivery of a new type keeps it `warning` for retry even once known to the detector; baseline entries observed during shadow are not broadcast when shadow is turned off. Push should only be enabled after separate pilot sign-off; existing Grafana alert rules stay enabled during shadow.
 
-### 3.5. Политика уведомлений основного контура
+### 3.5. Core Alerting Policy
 
-Цель — не тишина, а отделение новых отказов от известного состояния и планового обслуживания.
+The goal is not silence, but separating new failures from known state and routine maintenance.
 
-- **Cooldown — напоминание, а не новая авария.** Успешно доставленный активный инцидент повторяется не чаще `agent.cooldown` (по умолчанию 1h). Эскалация severity, новый инцидент и неудачная доставка не подавляются. Учащение напоминаний не является исправлением шума.
-- **Группировка — только отображение.** Однотипные `Kustomization`/`HelmRelease` одного кластера показываются одним блоком с полным списком объектов. Каждый инцидент сохраняет собственный fingerprint, доставку и retry. Общий `lastApplied` не доказывает общий коммит; текст сообщения прямо говорит, что причина не установлена. `HelmRepository` и другие источники группируются отдельно, потому что это другой класс отказа.
-- **Закреплённый деплой-борд.** Одно сообщение в Telegram редактируется на месте (`deployments.interval`, 2m) и закрепляется через `pinChatMessage`; message_id хранится в отдельном state-файле. Перед обновлением сверяется `getChat.pinned_message`: при снятом закрепе сообщение перепинивается, при удалении — пересоздаётся. В борд попадают только helm/deployment/pod/container-находки, с меткой `maintenance`; PVC, ноды, Kafka и MySQL остаются в сводке, но не в борде.
-- **Maintenance отделён от инцидента.** Устаревшие чарты, несовпадение `pinned_charts` и GitOps-drift помечаются `Maintenance` и остаются в отчёте, но не уходят в push без `notify.include_maintenance: true`. Неготовые Flux-объекты, нехватка реплик и дисковые проблемы остаются аварийными.
-- **Удержание для быстропроходящих условий.** `Pending`, нехватка реплик, CPU-throttling и Flux `Unknown` получают `HoldFor` из `degradation.sustain_for` / `helm.unknown_for`. Flux `ready=False` классифицируется по тексту ошибки из Loki: раскатка (`InProgress`) или отсутствие логов удерживается как warning `helm.not_ready_for`, явный отказ (`status: 'False'`, auth, connection, not found) остаётся мгновенным critical, а непрерывная неготовность дольше `helm.escalate_after` эскалируется в critical. Удержание накапливается только по успешным наблюдениям; неполный скан его прерывает, не закрывая инцидент. Подтверждённый critical не задерживается, а независимый warning под удерживаемой причиной не маскируется.
-- **AI видит ровно то, что отправляется.** Анализ строится по pending-инцидентам конкретного получателя/топика, а не по всему активному набору; при совпадении набора результат переиспользуется. В system prompt зафиксировано разделение фактов и гипотез. Интерактивный `/check` сохраняет полный срез.
-- **Проверки без ложного восстановления.** Реакция на изменение значения, pod или ревизии не считается новой аварией; исчезновение симптома закрывает инцидент только после успешного полного скана соответствующего watcher в выбранном кластере.
+- **Cooldown is a reminder, not a new outage.** Delivered active incidents remind no more often than `agent.cooldown` (default `1h`). Severity escalations, new incidents, and failed deliveries are never suppressed.
+- **Grouping is display-only.** Homogeneous `Kustomization`/`HelmRelease` bursts in one cluster render in a single block listing every object. Each incident keeps its own fingerprint, delivery tracking, and retry. Shared `lastApplied` does not prove a bad commit; messages state explicitly when root cause is unknown. `HelmRepository` and other source kinds group separately.
+- **Pinned deploy board.** A single Telegram message is edited in place (`deployments.interval`, `2m`) and pinned via `pinChatMessage`; `message_id` persists in a separate state file. Before editing, `getChat.pinned_message` is checked: unpinned boards are re-pinned, deleted ones are recreated. Only helm/deployment/pod/container findings appear (tagged `maintenance`); PVCs, nodes, Kafka, and MySQL remain in digests only.
+- **Maintenance is separate from incidents.** Outdated charts, `pinned_charts` mismatches, and GitOps drift carry `Maintenance` and stay report-only unless `notify.include_maintenance: true`. Unready Flux objects, missing replicas, and disk issues remain alertable.
+- **Transient holds.** `Pending`, missing replicas, CPU throttling, and Flux `Unknown` carry `HoldFor` from `degradation.sustain_for` / `helm.unknown_for`. Flux `ready=False` is classified via Loki logs: rollouts (`InProgress`) or missing logs hold as `warning` for `helm.not_ready_for`, explicit failures (`status: 'False'`, auth, connection, not found) fire immediately as `critical`, and continuous `False` longer than `helm.escalate_after` escalates to `critical` (in-memory `falseSince`, reset on restart). Holds accumulate only across complete scans; incomplete scans pause them without resolving incidents. Confirmed `critical` findings never wait.
+- **LLM sees exactly what is being sent.** Analysis runs over pending incidents scoped to a specific recipient/topic and is reused when scopes match. System prompts enforce separating facts from hypotheses. Interactive `/check` keeps the full snapshot.
+- **No false recovery.** Changing values, pods, or revisions is not treated as a new outage; missing symptoms close an incident only after a complete scan by the owning watcher in that cluster.
 
 ---
 
-## 4. Детальная спецификация: Инфраструктурный мониторинг (Phase 1)
+## 4. Detailed Specification: Infrastructure Monitoring (Phase 1)
 
-### 4.1. Актуальность Helm-чартов и GitOps (`internal/detect/infra/helm.go`)
+### 4.1. Helm Chart Freshness and GitOps (`internal/detect/infra/helm.go`)
 
 1. **Upstream Freshness (HelmRepo & OCI Registry)**:
-   - Парсинг `gotk_resource_info` для `HelmRepository` (`url`) и `HelmRelease` (`chart_name`, `chart_source_name`, `chart_source_namespace`, `revision`, `exported_namespace`, `name`).
-   - Обнаруженные репозитории и ключи корреляции разделены по `cluster/namespace/name`; кластер фильтруется до discovery. GitOps `sourceRef.namespace` дополняет отсутствующие labels; неоднозначность источника возвращается как ошибка. Явные `helm.repositories` являются глобальными name-based overrides.
-   - Дополнение политикой закреплённых версий (`pinned_charts`, например `kube-state-metrics` зафиксирован на совместимой с версией кластера версии).
-   - Загрузка `index.yaml` из HTTP/HTTPS Helm-репозиториев и тегов из OCI-реестров (`GET /v2/<repo>/tags/list` с поддержкой Bearer-авторизации `WWW-Authenticate`), сравнение по SemVer 2.0 (игнорируя prerelease, разделяя `major`/`minor`/`patch`).
-   - OCI-пагинация ограничена пятью страницами; наличие следующей страницы означает ошибку неполного каталога, а не успешное определение latest.
-   - Проверка **использования разных версий одного чарта** между сервисами и между окружениями (`dev` vs `production`).
+   - Parses `gotk_resource_info` for `HelmRepository` (`url`) and `HelmRelease` (`chart_name`, `chart_source_name`, `chart_source_namespace`, `revision`, `exported_namespace`, `name`).
+   - Discovered repositories and correlation keys are scoped by `cluster/namespace/name`; clusters are filtered before discovery. GitOps `sourceRef.namespace` fills missing labels; ambiguous sources fail with an error. Explicit `helm.repositories` act as global name-based overrides.
+   - Supports `pinned_charts` policy (e.g. pinning `kube-state-metrics` to a cluster-compatible version).
+   - Fetches `index.yaml` from HTTP/HTTPS Helm repos and tags from OCI registries (`GET /v2/<repo>/tags/list` with Bearer `WWW-Authenticate` support), comparing with SemVer 2.0 (ignoring prereleases, splitting `major`/`minor`/`patch`).
+   - OCI pagination is capped at 5 pages; a trailing link produces an incomplete-catalog error.
+   - Checks **chart version divergence** across services and environments (`dev` vs. `production`).
 2. **Flux GitOps Health & Sync Drift**:
-   - Проверка `ready != "True"` и `suspended == "true"` для `HelmRelease`, `HelmChart`, `HelmRepository`, `GitRepository`, `OCIRepository`, `Kustomization`.
-   - Классификация `ready=False` по Loki-логам flux-system: transient (`InProgress`) → warning + `helm.not_ready_for`; explicit failure → critical; отсутствие логов → warning + hold; непрерывный `False` дольше `helm.escalate_after` → critical (in-memory `falseSince`, сброс при рестарте процесса).
-   - Kustomization, ожидающая неготовые Flux-источники (парсинг `timeout waiting for: [Kind/ns/name status: '...']`), получает `AffectedByKey` источника и схлопывается коррелятором в его инцидент.
-   - `helm.severity_overrides` (cluster + namespaces с `!`-исключениями + kinds → severity/hold_for) переклассифицирует неготовые объекты; первое совпадение wins, применяется последней и может понизить даже эскалированный critical.
-   - Проверка расхождения ревизий: `HelmChart.revision != HelmRelease.revision`.
-   - Опциональная сверка с GitOps-репозиторием: `gitops_repo_path` — ручной checkout без обновления; `gitops_repo_url` — управляемый клон в `gitops_repo_dir`, который перед каждым сканом обновляется `fetch` + `reset --hard` на `gitops_repo_ref`. Ошибка обновления — watcher error, а не «drift отсутствует». Установленная версия должна удовлетворять SemVer-ограничению Git (`4.0.x`, `~1.2`, `>=1.0 <2.0`); точные версии сравниваются семантически. Для `image.tag` сохраняется сравнение строк.
-   - Проверка `workqueue_depth`, `controller_runtime_reconcile_errors_total` и отсутствия метрик (`kube_state_metrics` down / `gotk_resource_info` absent).
+   - Checks `ready != "True"` and `suspended == "true"` for `HelmRelease`, `HelmChart`, `HelmRepository`, `GitRepository`, `OCIRepository`, and `Kustomization`.
+   - Classifies `ready=False` from `flux-system` Loki logs: transient (`InProgress`) → `warning` + `helm.not_ready_for`; explicit failure → `critical`; no logs → `warning` + hold; continuous `False` > `helm.escalate_after` → `critical`.
+   - `Kustomization` waiting on unready Flux sources (`timeout waiting for: [Kind/ns/name status: '...']`) receives the source's `AffectedByKey` and collapses under its incident.
+   - `helm.severity_overrides` (cluster + namespaces with `!` excludes + kinds → severity/hold_for) reclassifies unready objects; first match wins, applied last, and may downgrade an escalated `critical`.
+   - Checks revision drift: `HelmChart.revision != HelmRelease.revision`.
+   - Optional GitOps repo diff: `gitops_repo_path` is a manual checkout; `gitops_repo_url` is a managed clone in `gitops_repo_dir` updated via `fetch` + `reset --hard` before each scan. Sync errors become watcher errors rather than "no drift". Installed versions are matched against SemVer constraints (`4.0.x`, `~1.2`, `>=1.0 <2.0`); `image.tag` uses exact string comparison.
+   - Checks `workqueue_depth`, `controller_runtime_reconcile_errors_total`, and missing metrics (`kube_state_metrics` down / `gotk_resource_info` absent).
 
-### 4.2. Деградация инфраструктуры и сервисов (`internal/detect/infra/degradation.go`)
+### 4.2. Infrastructure & Service Degradation (`internal/detect/infra/degradation.go`)
 
-1. **Узлы и Kubernetes**: `NotReady`, CPU usage > 85%, Mem available < 10%, Disk used > 85%, Conntrack > 80%, Pod `OOMKilled`, `CrashLoopBackOff`/`ImagePullBackOff`, `Pending`/`Unknown`, нехватка реплик Deployment, Container CPU throttling > 25%, PVC > 85%.
-   - В `degradation.node_disk_ignore` задаются исключения `(instance, mountpoint_regex)` для `node_disk_high`.
-   - В `connections.kafka_broker_hosts` задаётся соответствие `cluster -> host` для схлопывания шторма ошибок Kafka в корневую причину `kafka:<host>`.
-   - В `releases.default_apps_namespace` задаётся namespace по умолчанию для манифестов в `apps/` без явного `metadata.namespace`.
-   - В `openrouter.http_referer` настраивается заголовок `HTTP-Referer` для OpenRouter.
-2. **Стек наблюдаемости и БД/Брокеры**: устойчивый `up == 0` (`max_over_time(up[degradation.sustain_for]) == 0`, по умолчанию 5m; одиночный неудачный скрап не алертит), нездоровые upstreams Caddy (`caddy_reverse_proxy_upstreams_healthy == 0`), ошибки `vm_promscrape_scrapes_failed_total`, Kafka `kafka_brokers < 1`, партиции без лидера, растущий `kafka_consumergroup_lag`, MySQL replication != 1, высокая утилизация `max_used_connections / max_connections`.
-3. **Деградация сервисов (RED)**: gRPC `rpc_server_call_duration_seconds` error rate > 5%, p95 > 2s или > 3x от суточной медианы, HTTP/Caddy 5xx spike. При деградации сервиса вызываются enrichment-хуки Tempo (ошибочные/медленные трейсы) и Pyroscope (горячие функции CPU/goroutines).
+1. **Nodes & Kubernetes**: `NotReady`, CPU > 85%, Mem available < 10%, Disk used > 85%, Conntrack > 80%, Pod `OOMKilled`, `CrashLoopBackOff`/`ImagePullBackOff`, `Pending`/`Unknown`, missing Deployment replicas, Container CPU throttling > 25%, PVC > 85%.
+   - `degradation.node_disk_ignore` configures `(instance, mountpoint_regex)` exclusions for `node_disk_high`.
+   - `connections.kafka_broker_hosts` maps `cluster -> host` to collapse Kafka storms into `kafka:<host>`.
+   - `releases.default_apps_namespace` sets the default namespace for manifests under `apps/` omitting `metadata.namespace`.
+   - `openrouter.http_referer` configures the `HTTP-Referer` header for OpenRouter.
+2. **Observability Stack & DB/Brokers**: sustained `up == 0` (`max_over_time(up[degradation.sustain_for]) == 0`, default `5m`), unhealthy Caddy upstreams (`caddy_reverse_proxy_upstreams_healthy == 0`), `vm_promscrape_scrapes_failed_total`, Kafka `kafka_brokers < 1`, leaderless partitions, growing `kafka_consumergroup_lag`, MySQL replication != 1, high `max_used_connections / max_connections`.
+3. **Service Degradation (RED)**: gRPC `rpc_server_call_duration_seconds` error rate > 5%, p95 > 2s or > 3x the 24h median, HTTP/Caddy 5xx spike. Degraded services invoke Tempo (error/slow traces) and Pyroscope (CPU/goroutine hotspots) enrichment.
 
-### 4.3. Резкие вспышки ошибок соединений (`internal/detect/infra/connections.go`)
+### 4.3. Connection Error Spikes (`internal/detect/infra/connections.go`)
 
-Многоуровневая проверка по `QueryRange` (baseline по умолчанию 1h vs окно 10m, оценка Median + MAD + BurstRatio + MinFloor; шаг масштабируется под `max_baseline_points`) и по логам Loki:
+Multi-signal `QueryRange` detection (default 1h baseline vs. 10m window, Median + MAD + BurstRatio + MinFloor; step scaled to `max_baseline_points`) plus Loki log bursts:
 
-Сработавший сигнал проходит проверку живости: счётчики, из которых посчитан `rate()`, должны иметь сэмпл в `connections.liveness_window` (по умолчанию 2m), иначе находка отбрасывается. `rate()` экстраполирует последние сэмплы исчезнувшей серии до истечения staleness, поэтому всплеск на остановленном поде иначе продолжал бы «расти» после его удаления. При нулевой базовой медиане MAD z-score и ratio вырождаются в `value/(MinFloor*0.25)`; в summary они не печатаются.
+Triggered spikes must pass a liveness gate: underlying `rate()` counters must have a sample within `connections.liveness_window` (default `2m`) or the finding is dropped. Otherwise `rate()` extrapolates the final samples of deleted pods until staleness expires. When baseline median is zero, degenerate MAD z-score and ratio values are omitted from summaries.
 
-1. **Ядро / Сеть / K8s**: `node_netstat_TcpExt_ListenDrops`, `ListenOverflows`, `TCPSynRetrans`, `TCPTimeouts`, `Tcp_OutRsts`, `Tcp_InErrs`, `TcpExt_TCPRcvQDrop`, `node_nf_conntrack_stat_drop`, `insert_failed`, `container_network_{receive,transmit}_{errors,packets_dropped}_total`.
-2. **gRPC / RPC**: `rpc_client_call_duration_seconds_count{rpc_response_status_code=~"UNAVAILABLE|DEADLINE_EXCEEDED"}`, аналогично `rpc_server_*`.
-3. **Kafka**: `messaging_kafka_connect_errors_count_total` — warning; `messaging_kafka_read_errors_count_total`/`write_errors_count_total` — только informational, не пейджат; `mailing_kafka_publish_errors_total`.
-4. **БД и пулы соединений**: `db_pool_wait_count_total`, `db_sql_connection_wait_total`, `db_client_connections_timeouts`, `go_sql_wait_count_total`, `mysql_global_status_connection_errors_total`, `mysql_global_status_aborted_connects`.
-   - Альтернативные имена wait-счётчика выбираются в порядке `db_sql_connection_wait_total` → `go_sql_wait_count_total` → `go_sql_connections_wait_count_total` для одинаковых labels без имени метрики. Разные labelsets и независимые timeout-счётчики суммируются.
-   - Аддитивные счётчики объединяются после независимых `rate`, с восстановлением имени для корректного union: отсутствие одной метрики не убирает остальные, а одинаковые labels разных счётчиков не конфликтуют. Range-subquery для этого не используется.
-5. **Влияние на Kafka-консьюмеров**: `kafkax_consumer_partition_stalled > 0` (партиция стоит на записи после ретраев) — critical; растущий `kafka_consumergroup_lag` — impact-сигнал со стороны брокера. Клиентские `read`/`write` errors informational: одиночная transient-ошибка не является инцидентом консьюмера.
+1. **Kernel / Network / K8s**: `node_netstat_TcpExt_ListenDrops`, `ListenOverflows`, `TCPSynRetrans`, `TCPTimeouts`, `Tcp_OutRsts`, `Tcp_InErrs`, `TcpExt_TCPRcvQDrop`, `node_nf_conntrack_stat_drop`, `insert_failed`, `container_network_{receive,transmit}_{errors,packets_dropped}_total`.
+2. **gRPC / RPC**: `rpc_client_call_duration_seconds_count{rpc_response_status_code=~"UNAVAILABLE|DEADLINE_EXCEEDED"}` and matching `rpc_server_*`.
+3. **Kafka**: `messaging_kafka_connect_errors_count_total` (warning); `messaging_kafka_read_errors_count_total` / `write_errors_count_total` (informational only); `mailing_kafka_publish_errors_total`.
+4. **DB & Connection Pools**: `db_pool_wait_count_total`, `db_sql_connection_wait_total`, `db_client_connections_timeouts`, `go_sql_wait_count_total`, `mysql_global_status_connection_errors_total`, `mysql_global_status_aborted_connects`.
+   - Wait-counter aliases prefer `db_sql_connection_wait_total` → `go_sql_wait_count_total` → `go_sql_connections_wait_count_total` for identical non-name labelsets while keeping distinct pools and timeouts additive.
+   - Additive counters are unioned after independent `rate()` calls with restored source names, avoiding range subqueries.
+5. **Kafka Consumer Impact**: `kafkax_consumer_partition_stalled > 0` (partition stuck after retries) is `critical`; growing `kafka_consumergroup_lag` is a broker-side impact signal. Client read/write errors remain informational.
 6. **Proxy / Ingress / Scrape / SMTP**: `caddy_http_request_errors_total`, `caddy_http_request_duration_seconds_count{code=~"502|503|504"}`, `vm_promscrape_dial_errors_total`, `vm_http_conn_timeout_closed_conns_total`, `mailing_smtp_dial_errors_total`.
-7. **Loki Log Burst**: `sum by (cluster, namespace, service_name) (count_over_time(... |~ "connection refused|connection reset|broken pipe|unexpected EOF|i/o timeout|Client.Timeout|context deadline exceeded|dial tcp|no such host|too many connections|pool exhausted|TLS handshake" [5m]))` с проверкой скачка относительно предыдущего часа и выводом реальных строк логов.
+7. **Loki Log Burst**: `sum by (cluster, namespace, service_name) (count_over_time(... |~ "connection refused|connection reset|broken pipe|unexpected EOF|i/o timeout|Client.Timeout|context deadline exceeded|dial tcp|no such host|too many connections|pool exhausted|TLS handshake" [5m]))` compared to the prior hour's average with sample log lines.
 
 ---
 
-### 4.4. Доступ к боту и экспорт LLM-контекста
+### 4.4. Bot Access Control and LLM Context Export
 
-Команды бота разрешаются только через `allowed_chat_ids`, числовой `chat_id` либо явный `allow_all_chats`. Без такой политики запуск запрещён до обращения к Telegram. Четыре worker обслуживают ограниченную очередь из 16 команд; переполнение отклоняется, отмена отбрасывает очередь.
+Bot commands are permitted only via `allowed_chat_ids`, a numeric `chat_id`, or explicit `allow_all_chats`. Without a policy, startup fails before contacting Telegram. Four workers serve a bounded queue of 16 commands; overflow is rejected and cancellation discards queued work.
 
-OpenRouter включается только через `openrouter.enabled: true` либо явный CLI-флаг `--openrouter-api-key`; API key из окружения не отменяет `enabled: false`.
-По умолчанию `include_evidence_samples: false`: samples и их известные копии в текстовых полях исключаются до усечения контекста. При явном включении samples, а также остальной экспортируемый текст, проходят best-effort redaction распространённых credentials/PII. Это не гарантия полной анонимизации: чувствительную инфраструктуру следует подключать только к согласованному провайдеру или внутреннему endpoint.
+OpenRouter runs only with `openrouter.enabled: true` or explicit `--openrouter-api-key`; `OPENROUTER_API_KEY` alone does not override `enabled: false`.
+By default `include_evidence_samples: false`: samples and their known copies in text fields are stripped before context truncation. When explicitly enabled, samples and remaining exported text pass through best-effort credential/PII redaction. This is not guaranteed full anonymization: sensitive environments should use an approved provider or internal endpoint.
 
-Периодическая сводка `digest` идёт отдельным контуром: на каждый кластер из `digest.clusters` отправляется одно сообщение с инцидентами/проверками этого кластера и Loki-агрегатом `level=error` по тому же label. Отдельный opt-in `digest.include_log_samples` разрешает передать OpenRouter выборку текстов ошибок; это не отменяет best-effort redaction и не гарантирует полную анонимизацию. Первая сводка после старта отправляется через `digest.interval`, а не сразу: частые рестарты не должны множить тяжёлые Loki-агрегаты.
+The periodic `digest` runs per cluster in `digest.clusters`, combining that cluster's incidents/checks with Loki `level=error` aggregates for the same label. Opt-in `digest.include_log_samples` sends sampled error lines to OpenRouter (still best-effort redaction). The first digest waits one `digest.interval` after startup so frequent restarts do not multiply heavy Loki aggregations.
 
-## 5. Дорожная карта развития (Phase 2 & Phase 3)
+## 5. Roadmap (Phase 2 & Phase 3)
 
-- **Phase 2 (Глубокое расследование и аудит Grafana)**:
-  - `internal/investigators/traces`: автоматический критический путь по Tempo traceID, выявление каскадного источника (upstream vs downstream DB/gRPC/Kafka).
-  - `internal/investigators/pyroscope`: автоматический diff флеймграфов (`process_cpu`, `goroutines`, `mutex:delay`, `inuse_space`) между окном до инцидента и окном деградации — выделение топ-функций с максимальным приростом.
-  - `internal/detect/alerts`: аудит правил Grafana Alerting (зависшие `nodata`/`error` правила, неработающие выражения, дублирование).
-- **Phase 3 (LLM-триаж и замкнутый цикл)**:
-  - Интеграция с OpenRouter/LLM (поддерживая `OpenRouter-REST`) для формирования краткого postmortem/гипотезы на основе собранных фактов (без галлюцинаций — только по `Evidence`).
-  - Публикация аннотаций на дашбордах Grafana в моменты вспышек/деградаций и интерактивные отчёты в Telegram (`tgproxy`).
+- **Phase 2 (Deep investigation & Grafana audit)**:
+  - `internal/investigators/traces`: automatic Tempo critical-path analysis to distinguish upstream vs. downstream DB/gRPC/Kafka bottlenecks.
+  - `internal/investigators/pyroscope`: automatic flamegraph diffing (`process_cpu`, `goroutines`, `mutex:delay`, `inuse_space`) between pre-incident and degraded windows.
+  - `internal/detect/alerts`: Grafana Alerting rule audit (stuck `nodata`/`error` rules, broken expressions, duplicates).
+- **Phase 3 (LLM triage & closed loop)**:
+  - OpenRouter/LLM postmortem hypotheses grounded strictly in `Evidence`.
+  - Grafana dashboard annotations on spikes/degradations and interactive Telegram (`tgproxy`) reporting.

@@ -1,20 +1,22 @@
-# Подключение внешних зависимостей
+[English](INTEGRATIONS.md) | [Русский](INTEGRATIONS.ru.md)
 
-Пошаговое руководство по подключению и настройке всех внешних систем, с которыми работает `deploy-watcher` (Endministator).
+# Connecting External Dependencies
 
-> Полный пример конфигурации: [`../config.example.yaml`](../config.example.yaml).
-> Как устроен конвейер внутри: [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).
-> Проект расширяемой прослойки драйверов: [`PROVIDERS_DESIGN.md`](PROVIDERS_DESIGN.md).
+Step-by-step setup and protocol reference for every external system supported by `deploy-watcher` (Endministator).
+
+> Complete configuration example: [`../config.example.yaml`](../config.example.yaml).
+> Internal runtime pipeline: [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).
+> Proposed provider/adapter layer: [`PROVIDERS_DESIGN.md`](PROVIDERS_DESIGN.md).
 
 ---
 
-## 1. Grafana и стек телеметрии
+## 1. Grafana and Telemetry Stack
 
-Поддерживаются два способа доступа к Prometheus/VictoriaMetrics, Loki, Tempo и Pyroscope:
+Two connection modes are supported for Prometheus/VictoriaMetrics, Loki, Tempo, and Pyroscope:
 
-### Вариант A: через Grafana Datasource Proxy (рекомендуется для старта)
+### Option A: Grafana Datasource Proxy (recommended to start)
 
-Один Grafana Service Account Token даёт доступ ко всем датасорсам через `/api/datasources/proxy/uid/<uid>`:
+A single Grafana Service Account Token provides access to all datasources via `/api/datasources/proxy/uid/<uid>`:
 
 ```yaml
 grafana:
@@ -28,14 +30,14 @@ grafana:
     pyroscope_uid: "pyroscope"
 ```
 
-1. В Grafana: **Administration → Users and access → Service accounts → Add service account**.
-2. Роль: `Viewer` (чтение датасорсов и `/api/health`). Если включено `notify.grafana_annotate_incidents: true`, добавьте право создания аннотаций (`Editor` или гранулярный `annotations:write`).
-3. Выпустите токен и передайте его через переменную окружения `GRAFANA_TOKEN`.
-4. Узнайте UID датасорсов из URL в Grafana (`Connections → Data sources → <источник>`) или через API `GET /api/datasources`.
+1. In Grafana: **Administration → Users and access → Service accounts → Add service account**.
+2. Role: `Viewer` (datasource reads and `/api/health`). If `notify.grafana_annotate_incidents: true`, grant annotation write permissions (`Editor` or `annotations:write`).
+3. Create a token and pass it via `GRAFANA_TOKEN`.
+4. Locate datasource UIDs in the Grafana UI URL (**Connections → Data sources → \<source\>**) or via `GET /api/datasources`.
 
-### Вариант B: прямое подключение к хранилищам
+### Option B: Direct Backend URLs
 
-Если агент работает внутри сети мониторинга и имеет прямой доступ к бэкендам, задайте URL в секции `direct` (любое непустое поле перекрывает Grafana Proxy для соответствующего источника; `grafana.url` при этом всё равно используется для генерации Explore-ссылок и аннотаций):
+If the agent runs inside the monitoring network, set URLs under `direct` (any non-empty field overrides Grafana Proxy for that signal; `grafana.url` is still used for Explore links and annotations):
 
 ```yaml
 direct:
@@ -45,79 +47,79 @@ direct:
   pyroscope_url: "http://pyroscope:4040"
 ```
 
-> Минимум одно из `grafana.url` или `direct.victoriametrics_url` должно быть задано.
+> At least one of `grafana.url` or `direct.victoriametrics_url` must be configured.
 
-### Используемые HTTP-эндпоинты
+### HTTP Endpoints Used
 
-| Клиент | Эндпоинт | Назначение |
+| Client | Endpoint | Purpose |
 |---|---|---|
-| `GrafanaClient` | `GET /api/health` | Проверка доступности и версии (`/status`) |
-| `GrafanaClient` | `GET /api/datasources` | Список датасорсов |
-| `GrafanaClient` | `GET /api/alertmanager/grafana/api/v2/alerts?active=true` | Активные алерты Grafana Alerting |
-| `GrafanaClient` | `POST /api/annotations` | Публикация аннотаций об инцидентах |
-| `PrometheusClient` | `GET <prefix>/api/v1/query` | Instant PromQL/MetricsQL |
-| `PrometheusClient` | `GET <prefix>/api/v1/query_range` | Range-запросы для `connections` |
-| `PrometheusClient` | `GET <prefix>/api/v1/label/<label>/values` | Значения лейблов |
-| `LokiClient` | `GET <prefix>/loki/api/v1/query_range` | Выборка логов (`flux-system`, сэмплы, `applications`) |
-| `LokiClient` | `GET <prefix>/loki/api/v1/query` | Instant LogQL-метрики (`count_over_time`) |
-| `TempoClient` | `GET <prefix>/api/search` | Поиск ошибочных и медленных трейсов |
-| `PyroscopeClient` | `GET <prefix>/pyroscope/render` | Flamebearer JSON для top self-time функций |
+| `GrafanaClient` | `GET /api/health` | Health and version check (`/status`) |
+| `GrafanaClient` | `GET /api/datasources` | List datasources |
+| `GrafanaClient` | `GET /api/alertmanager/grafana/api/v2/alerts?active=true` | Active Grafana Alerting alerts |
+| `GrafanaClient` | `POST /api/annotations` | Publish incident annotations |
+| `PrometheusClient` | `GET <prefix>/api/v1/query` | Instant PromQL/MetricsQL queries |
+| `PrometheusClient` | `GET <prefix>/api/v1/query_range` | Range queries for `connections` |
+| `PrometheusClient` | `GET <prefix>/api/v1/label/<label>/values` | Label value lookups |
+| `LokiClient` | `GET <prefix>/loki/api/v1/query_range` | Log queries (`flux-system`, samples, `applications`) |
+| `LokiClient` | `GET <prefix>/loki/api/v1/query` | Instant LogQL metric queries (`count_over_time`) |
+| `TempoClient` | `GET <prefix>/api/search` | Search error and slow traces |
+| `PyroscopeClient` | `GET <prefix>/pyroscope/render` | Flamebearer JSON for top self-time functions |
 
-Где `<prefix>` равен `""` при прямом URL или `"/api/datasources/proxy/uid/<uid>"` через Grafana Proxy.
+`<prefix>` is `""` for direct URLs or `"/api/datasources/proxy/uid/<uid>"` via Grafana Proxy.
 
-HTTP-клиент не повторяет ответы `5xx`, чтобы не удваивать нагрузку на перегруженные источники (например, при `504` на тяжёлом range-запросе).
+The HTTP client does not retry `5xx` responses to avoid doubling load on overloaded backends (for example, a `504` on an expensive range query).
 
-### Ожидаемые метрики и labels
+### Expected Metrics and Labels
 
-- **Общий label кластера**: `cluster` (в `connections` серии без `cluster` пропускаются).
+- **Cluster label**: `cluster` (`connections` skips series without a `cluster` label).
 - **Flux / Helm**: `gotk_resource_info`, `workqueue_depth{job="flux"}`, `controller_runtime_reconcile_errors_total`, `kube_deployment_created{namespace="flux-system"}`.
-- **Kubernetes / узлы**: `kube_node_status_condition`, `node_cpu_seconds_total`, `node_memory_MemAvailable_bytes`, `node_memory_MemTotal_bytes`, `node_filesystem_{avail,size}_bytes`, `node_nf_conntrack_entries*`, `kube_pod_container_status_*`, `kube_pod_status_phase`, `kube_deployment_{spec_replicas,status_replicas_available}`, `container_cpu_cfs_*`, `kubelet_volume_stats_*`.
-- **Стек и RED**: `up`, `caddy_reverse_proxy_upstreams_healthy`, `caddy_http_request_*`, `kafka_brokers`, `kafka_topic_partition_leader`, `kafka_consumergroup_lag`, `kafkax_consumer_partition_stalled`, `mysql_up`, `mysql_replication_status`, `rpc_{server,client}_call_duration_seconds_*`.
-- **Логи Loki**: labels `cluster`, `namespace`, `service_name`, `level`.
+- **Kubernetes / nodes**: `kube_node_status_condition`, `node_cpu_seconds_total`, `node_memory_MemAvailable_bytes`, `node_memory_MemTotal_bytes`, `node_filesystem_{avail,size}_bytes`, `node_nf_conntrack_entries*`, `kube_pod_container_status_*`, `kube_pod_status_phase`, `kube_deployment_{spec_replicas,status_replicas_available}`, `container_cpu_cfs_*`, `kubelet_volume_stats_*`.
+- **Stack & RED**: `up`, `caddy_reverse_proxy_upstreams_healthy`, `caddy_http_request_*`, `kafka_brokers`, `kafka_topic_partition_leader`, `kafka_consumergroup_lag`, `kafkax_consumer_partition_stalled`, `mysql_up`, `mysql_replication_status`, `rpc_{server,client}_call_duration_seconds_*`.
+- **Loki logs**: labels `cluster`, `namespace`, `service_name`, `level`.
 
 ---
 
-## 2. GitOps-репозиторий (Flux)
+## 2. GitOps Repository (Flux)
 
-Нужен для проверки дрифта (`helm`) и обязателен для трекера релизов (`releases.enabled: true`). Доступны два **взаимоисключающих** режима:
+Used for GitOps drift checks (`helm`) and required when `releases.enabled: true`. Two **mutually exclusive** modes are supported:
 
-### Вариант 1: локальный checkout (только чтение)
+### Option 1: Local Checkout (Read-only)
 
 ```yaml
 helm:
   gitops_repo_path: "/path/to/gitops"
 ```
 
-Или через CLI-флаг `--gitops-dir /path/to/gitops`. Агент не делает `git fetch`/`pull` — обновление checkout остаётся на вашей стороне.
+Or pass `--gitops-dir /path/to/gitops`. The agent never runs `git fetch`/`pull` on a manual checkout.
 
-### Вариант 2: управляемый клон
+### Option 2: Agent-managed Clone
 
 ```yaml
 helm:
   gitops_repo_url: "ssh://git@github.com/org/gitops.git"
-  gitops_repo_dir: ""   # пусто = ~/.cache/endministator/gitops
-  gitops_repo_ref: ""   # пусто = ветка по умолчанию
+  gitops_repo_dir: ""   # empty = ~/.cache/endministator/gitops
+  gitops_repo_ref: ""   # empty = default branch
   gitops_clusters: ["production", "dev"]
 ```
 
-- При отсутствии `.git` агент выполняет `git clone --quiet` (с `--branch <ref> --single-branch`, если задан `gitops_repo_ref`).
-- Перед каждым сканом / шагом релизов выполняет `fetch --prune` и `reset --hard FETCH_HEAD` (при заданном `ref`) или `pull --ff-only` (если `ref` пуст). Не указывайте рабочую директорию разработчика!
-- Команды `git` запускаются с `GIT_TERMINAL_PROMPT=0` и по умолчанию `GIT_SSH_COMMAND="ssh -o BatchMode=yes"` (при необходимости переопределите `GIT_SSH_COMMAND` в окружении процесса).
-- Ошибка синхронизации возвращается как `watcher error` — дрифт в таком проходе не заявляется.
+- Clones with `git clone --quiet` (adding `--branch <ref> --single-branch` if `gitops_repo_ref` is set).
+- Before each scan / release step, runs `fetch --prune` and `reset --hard FETCH_HEAD` (when `ref` is set) or `pull --ff-only` (when `ref` is empty). Do not point this at a developer working tree.
+- Invokes `git` with `GIT_TERMINAL_PROMPT=0` and defaults `GIT_SSH_COMMAND` to `"ssh -o BatchMode=yes"` (override `GIT_SSH_COMMAND` in the environment if needed).
+- Sync failures are surfaced as watcher errors; no drift is claimed for that pass.
 
-### Ожидаемая структура для `releases`
+### Expected Layout for `releases`
 
-- `apps/<cluster>/*.yaml` → kustomization `apps`, namespace по умолчанию берётся из `releases.default_apps_namespace` (`"default"`), если `metadata.namespace` не задан.
+- `apps/<cluster>/*.yaml` → kustomization `apps`; missing `metadata.namespace` falls back to `releases.default_apps_namespace` (`"default"`).
 - `infrastructure/<cluster>/*.yaml` → kustomization `infrastructure`.
 - `clusters/...` → kustomization `flux-system`.
-- Игнорируются: `kustomization.yaml`/`kustomization.yml`, `*.sops.yaml`, `*.enc.yaml`.
-- Опциональные git-трейлеры в теле коммита: `Flux-Env`, `Triggered-By`, `Source`.
+- Ignored files: `kustomization.yaml`/`kustomization.yml`, `*.sops.yaml`, `*.enc.yaml`.
+- Optional commit body trailers: `Flux-Env`, `Triggered-By`, `Source`.
 
 ---
 
-## 3. Helm-репозитории и OCI-реестры
+## 3. Helm Repositories and OCI Registries
 
-Источники чартов автоматически обнаруживаются из `gotk_resource_info` (`HelmRepository`). Для приватных реестров или переопределения URL используйте `helm.repositories` (name-based override, действует во всех кластерах и namespace):
+Chart sources are auto-discovered from `gotk_resource_info` (`HelmRepository`). Use `helm.repositories` to override URLs or supply credentials (name-based overrides apply across all clusters and namespaces):
 
 ```yaml
 helm:
@@ -137,16 +139,16 @@ helm:
       reason: "Kubernetes 1.24 compatibility"
 ```
 
-- **Helm (`type: helm`)**: запрашивает `<url>/index.yaml` и сравнивает версии по SemVer 2.0 (игнорируя prerelease).
-- **OCI (`type: oci`)**: запрашивает `/v2/<repo>/tags/list` с поддержкой Basic Auth и Bearer token challenge (`WWW-Authenticate`). Пагинация ограничена **5 страницами** — при наличии следующей страницы возвращается ошибка неполного каталога.
+- **Helm (`type: helm`)**: fetches `<url>/index.yaml` and compares versions with SemVer 2.0 (ignoring prereleases).
+- **OCI (`type: oci`)**: queries `/v2/<repo>/tags/list` with Basic Auth and Bearer token challenge (`WWW-Authenticate`). Pagination is capped at **5 pages**; hitting a further page reports an incomplete-catalog error.
 
 ---
 
-## 4. OpenRouter и совместимые LLM-провайдеры
+## 4. OpenRouter and Compatible LLM Proxies
 
 ```yaml
 openrouter:
-  enabled: false # Обязательный явный opt-in (или флаг --openrouter-api-key)
+  enabled: false # Explicit opt-in required (or --openrouter-api-key flag)
   base_url: "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
   api_key: "${OPENROUTER_API_KEY}"
   model: "openrouter/free"
@@ -156,20 +158,20 @@ openrouter:
   max_tokens: 4096
 ```
 
-- Наличие `OPENROUTER_API_KEY` **не** включает интеграцию при `enabled: false`.
-- Можно указать любой OpenAI/OpenRouter-совместимый прокси через `base_url` / `OPENROUTER_BASE_URL` / `--openrouter-base-url`.
-- `http_referer` передаётся в заголовке `HTTP-Referer`.
-- По умолчанию `Evidence.Samples` исключаются из промпта. При `include_evidence_samples: true` (или `digest.include_log_samples: true`) данные проходят best-effort redaction (ключи, токены, JWT, PEM, email, IP, телефоны), но это не гарантирует 100% анонимизации — для чувствительной инфраструктуры используйте внутренний LLM-endpoint.
+- Setting `OPENROUTER_API_KEY` alone does **not** enable LLM calls when `enabled: false`.
+- Point `base_url` / `OPENROUTER_BASE_URL` / `--openrouter-base-url` at any OpenRouter-compatible endpoint or proxy.
+- `http_referer` sets the `HTTP-Referer` header.
+- `Evidence.Samples` are excluded by default. When `include_evidence_samples: true` (or `digest.include_log_samples: true`), exported text goes through best-effort redaction (keys, tokens, JWT, PEM, email, IPs, phone numbers), which does not guarantee complete anonymization; use an internal LLM endpoint for sensitive infrastructure.
 
 ---
 
-## 5. Telegram Bot API, `tgproxy` и Webhook
+## 5. Telegram Bot API, `tgproxy`, and Webhook
 
-### Прямой Telegram Bot API
+### Direct Telegram Bot API
 
 ```yaml
 telegram:
-  enabled: false # авто-включается, если заданы bot_token и chat_id (или tgproxy_url)
+  enabled: false # auto-enabled when bot_token and chat_id (or tgproxy_url) are set
   bot_token: "${TELEGRAM_BOT_TOKEN}"
   api_url: "${TELEGRAM_API_URL:-https://api.telegram.org}"
   chat_id: "${TELEGRAM_CHAT_ID}"
@@ -178,35 +180,35 @@ telegram:
     helm: "101"
     degradation: "102"
     connection: "103"
-  allowed_chat_ids: []   # обязателен allowlist, числовой chat_id или allow_all_chats: true
+  allowed_chat_ids: []   # allowlist, numeric chat_id, or allow_all_chats: true is required
   allow_all_chats: false
   poll_timeout: "25s"
   watch_on_bot: true
   rich_messages: true
 ```
 
-- Без политики доступа (`allowed_chat_ids`, числовой `chat_id` или явный `allow_all_chats: true`) бот отказывается запускаться.
-- В супергруппах с топиками маршрутизация по категориям настраивается через `thread_ids` (`helm`, `degradation`, `connection`).
-- При `deployments.enabled: true` выдайте боту право закреплять сообщения (`pinChatMessage`) и запрашивать `getChat`.
-- `rich_messages: true` использует `sendRichMessage` (до 32k символов) и автоматически откатывается на разбивку `sendMessage` (≤ 3800 UTF-16 видимых символов), если API не поддерживает метод или включён `tgproxy_url`.
-- Команды бота: `/check`, `/helm`, `/degradation`, `/connections`, `/applications`, `/status`, `/releases`, `/ask <вопрос>`, `/help`.
+- Bot refuses to start unless `allowed_chat_ids`, a numeric `chat_id`, or `allow_all_chats: true` is configured.
+- Supergroup topic routing is configured via `thread_ids` (`helm`, `degradation`, `connection`).
+- For `deployments.enabled: true`, grant the bot permission to pin messages (`pinChatMessage`) and read chat info (`getChat`).
+- `rich_messages: true` uses `sendRichMessage` (up to 32k chars) and falls back automatically to chunked `sendMessage` (≤ 3800 visible UTF-16 code units) when unsupported or when `tgproxy_url` is set.
+- Bot commands: `/check`, `/helm`, `/degradation`, `/connections`, `/applications`, `/status`, `/releases`, `/ask <question>`, `/help`.
 
-### HTTP alert relay (`tgproxy`)
+### HTTP Alert Relay (`tgproxy`)
 
-Если прямой доступ к Bot API недоступен или push-уведомления идут через ретранслятор:
+When direct Bot API access is unavailable or push alerts go through a relay:
 
-- Задайте `telegram.tgproxy_url` (или `TGPROXY_URL` / `--tgproxy-url`).
-- Протокол: `POST <tgproxy_url>` с JSON `{"message": "<html>"}` и заголовками:
+- Set `telegram.tgproxy_url` (or `TGPROXY_URL` / `--tgproxy-url`).
+- Protocol: `POST <tgproxy_url>` with JSON `{"message": "<html>"}` and headers:
   - `X-BOT-TOKEN: <bot_token>`
   - `X-CHAT-ID: <chat_id>`
-  - `X-THREAD-ID: <thread_id>` (если задан)
-- Inline-кнопки (`ack`/`silence`) и `sendRichMessage` через `tgproxy` не передаются — используется классический HTML.
+  - `X-THREAD-ID: <thread_id>` (when set)
+- Inline keyboards (`ack`/`silence`) and `sendRichMessage` are not supported over `tgproxy`; classic HTML is sent instead.
 
 ### Generic Webhook (`notify.webhook_url`)
 
-- Протокол: `POST <webhook_url>` (`Content-Type: application/json`, таймаут `10s`).
-- Заголовки (если заданы в `notify`): `X-THREAD-ID`, `X-CHAT-ID`, `X-BOT-TOKEN`.
-- Тело запроса (совместимо с Grafana/tgproxy webhook):
+- Protocol: `POST <webhook_url>` (`Content-Type: application/json`, `10s` timeout).
+- Optional headers (from `notify`): `X-THREAD-ID`, `X-CHAT-ID`, `X-BOT-TOKEN`.
+- Request payload (Grafana/tgproxy webhook compatible):
 
 ```json
 {
@@ -239,21 +241,21 @@ telegram:
 
 ---
 
-## 6. Переменные окружения и CLI-флаги
+## 6. Environment Variables and CLI Flags
 
-В YAML поддерживается подстановка `${VAR}` и `${VAR:-default}` (при загрузке файла).
+YAML supports `${VAR}` and `${VAR:-default}` expansion when loaded.
 
-Приоритет источников: **CLI-флаги → переменные окружения → YAML-конфиг → встроенные дефолты** (секретные поля из env заполняются, только если соответствующее поле в YAML пусто).
+Precedence: **CLI flags → environment variables → YAML config → built-in defaults** (secret fields from env only apply when the YAML value is empty).
 
-| Env-переменная | CLI-флаг | Поле конфига |
+| Environment variable | CLI flag | Config field |
 |---|---|---|
 | `GRAFANA_URL` | — | `grafana.url` |
-| `GRAFANA_TOKEN` | — | `grafana.token` (если пусто) |
+| `GRAFANA_TOKEN` | — | `grafana.token` (if empty) |
 | `VICTORIAMETRICS_URL` | — | `direct.victoriametrics_url` |
 | `LOKI_URL` | — | `direct.loki_url` |
 | `TEMPO_URL` | — | `direct.tempo_url` |
 | `PYROSCOPE_URL` | — | `direct.pyroscope_url` |
-| `OPENROUTER_API_KEY` | `--openrouter-api-key` | `openrouter.api_key` (флаг также включает `enabled: true`) |
+| `OPENROUTER_API_KEY` | `--openrouter-api-key` | `openrouter.api_key` (flag also sets `enabled: true`) |
 | `OPENROUTER_BASE_URL` | `--openrouter-base-url` | `openrouter.base_url` |
 | `OPENROUTER_MODEL` | `--openrouter-model` | `openrouter.model` |
 | `TELEGRAM_BOT_TOKEN` | `--tg-token` | `telegram.bot_token` |
@@ -261,5 +263,5 @@ telegram:
 | `TELEGRAM_CHAT_ID` | `--tg-chat-id` | `telegram.chat_id` |
 | `TELEGRAM_THREAD_ID` | `--tg-thread-id` | `telegram.thread_id` |
 | `TGPROXY_URL` | `--tgproxy-url` | `telegram.tgproxy_url` |
-| `OCI_REGISTRY_USER` / `OCI_REGISTRY_PASSWORD` | — | подстановка в `helm.repositories[].username/password` |
-| `ENDMINISTATOR_WEBHOOK_URL` | — | подстановка в `notify.webhook_url` |
+| `OCI_REGISTRY_USER` / `OCI_REGISTRY_PASSWORD` | — | expanded in `helm.repositories[].username/password` |
+| `ENDMINISTATOR_WEBHOOK_URL` | — | expanded in `notify.webhook_url` |
