@@ -285,3 +285,27 @@ degradation:
 		t.Fatal("expected invalid node_disk_ignore regex to fail")
 	}
 }
+
+func TestExampleConfigLoads(t *testing.T) {
+	for _, k := range []string{
+		"GRAFANA_URL", "GRAFANA_TOKEN", "VICTORIAMETRICS_URL", "LOKI_URL", "TEMPO_URL", "PYROSCOPE_URL",
+		"OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "OPENROUTER_MODEL",
+		"TELEGRAM_BOT_TOKEN", "TELEGRAM_API_URL", "TELEGRAM_CHAT_ID", "TELEGRAM_THREAD_ID", "TGPROXY_URL",
+		"OCI_REGISTRY_USER", "OCI_REGISTRY_PASSWORD", "ENDMINISTATOR_WEBHOOK_URL",
+	} {
+		t.Setenv(k, "")
+	}
+	cfg, err := Load(filepath.Join("..", "..", "config.example.yaml"))
+	if err != nil {
+		t.Fatalf("config.example.yaml failed to load: %v", err)
+	}
+	if cfg.Grafana.URL != "https://grafana.example.com" {
+		t.Fatalf("unexpected grafana.url: %q", cfg.Grafana.URL)
+	}
+	if cfg.Releases.DefaultAppsNamespace != "default" {
+		t.Fatalf("unexpected releases.default_apps_namespace: %q", cfg.Releases.DefaultAppsNamespace)
+	}
+	if cfg.OpenRouter.HTTPReferer != "https://github.com/FireAnomaly/deploy-watcher" {
+		t.Fatalf("unexpected openrouter.http_referer: %q", cfg.OpenRouter.HTTPReferer)
+	}
+}

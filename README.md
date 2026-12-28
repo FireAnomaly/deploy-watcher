@@ -72,7 +72,7 @@
 
 ```bash
 cd endministator
-cp configs/endministator.example.yaml config.yaml
+cp config.example.yaml config.yaml
 export GRAFANA_TOKEN="glsa_..."
 
 # Однократная проверка всей инфраструктуры
@@ -82,7 +82,7 @@ go run ./cmd/endministator check --config config.yaml --format text
 go run ./cmd/endministator helm --config config.yaml --gitops-dir ../gitops
 go run ./cmd/endministator degradation --config config.yaml
 go run ./cmd/endministator connections --config config.yaml
-go run ./cmd/endministator applications --config config-example.yaml --format text
+go run ./cmd/endministator applications --config config.example.yaml --format text
 
 # Непрерывный режим
 go run ./cmd/endministator watch --config config.yaml --interval 2m

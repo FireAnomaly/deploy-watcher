@@ -10,7 +10,7 @@ grafana:
     tempo_uid: "tempo"
     pyroscope_uid: "pyroscope"
 
-# Опционально: прямые URL к хранилищам (если агент запущен внутри сети ВМ мониторинга).
+# Опционально: прямые URL к хранилищам (если агент запущен внутри сети мониторинга).
 # Если пусто — запросы идут через Grafana Proxy.
 direct:
   victoriametrics_url: "" # напр. http://victoriametrics:8428
@@ -26,12 +26,16 @@ agent:
 
 helm:
   enabled: true
+  # Режим доставки находок: realtime | digest | off
   mode: "realtime"
   check_upstream: true
+  # Режим проверки свежих версий чартов: realtime | digest | weekly | off
   upstream_mode: "weekly"
   upstream_digest_interval: "168h"
+  upstream_digest_thread_id: ""
+  # Режим уведомлений о GitOps-дрифте: realtime | digest | off
   drift_mode: "digest"
-  # Delay warning pushes for Unknown readiness until successful scans sustain it.
+  # Задержка warning-уведомлений для Unknown readiness до устойчивого наблюдения.
   unknown_for: "5m"
   # ready=False с текстом "InProgress" (идёт раскатка) или без логов держится как warning это
   # время до уведомления; явные ошибки (401/403, connection refused, not found) — critical сразу.
@@ -41,9 +45,10 @@ helm:
   # Переопределения severity неготовых Flux-объектов по кластеру/namespace/kind; первое совпадение wins.
   # namespaces: "name" — только этот namespace, "!name" — любой кроме него (в YAML берите в кавычки).
   severity_overrides:
-    - cluster: dev
+    - cluster: "dev"
       namespaces: ["!apps"]
-      severity: warning
+      kinds: []
+      severity: "warning"
       hold_for: "15m"
   # Вариант 1: ручной локальный checkout. Агент его не обновляет.
   gitops_repo_path: ""
@@ -78,7 +83,9 @@ helm:
 
 degradation:
   enabled: true
+  # Режим доставки детектора: realtime | digest | off
   mode: "realtime"
+  # Режим по умолчанию для отдельных правил: realtime | digest | off
   default_rule_mode: "digest"
   rule_modes:
     node_not_ready: "realtime"
@@ -92,13 +99,13 @@ degradation:
     cpu_throttling: "off"
     conntrack_high: "digest"
   lookback: "24h"
-  # Sustained successful observations for Pending/Unknown pods, missing replicas and CPU throttling.
-  # Set 0s for immediate warning delivery; critical confirmed faults are never held.
+  # Выдержка для Pending/Unknown подов, нехватки реплик и CPU throttling.
+  # 0s — отправлять warning сразу; подтверждённый critical не задерживается.
   sustain_for: "5m"
   node_cpu_warn_pct: 85
   node_mem_warn_pct: 90
   node_disk_warn_pct: 85
-  # Optional instance/mountpoint exclusions from disk-usage alerts.
+  # Опциональные исключения (instance / mountpoint_regex) из проверок заполнения дисков.
   # node_disk_ignore:
   #   - instance: "node-1"
   #     mountpoint_regex: "/|/home"
@@ -116,29 +123,31 @@ degradation:
 
 connections:
   enabled: true
+  # Режим работы: realtime | digest | enrichment | off
   mode: "enrichment"
-  # Query cost guard: the baseline is sampled with a coarse step and at most
-  # max_baseline_points steps per signal. Wide 6h/1m scans over container_*
-  # series are expensive enough to overload VictoriaMetrics.
+  # Защита стоимости запросов: baseline опрашивается крупным шагом и не более
+  # max_baseline_points шагов на сигнал.
   baseline_window: "1h"
   current_window: "10m"
   step: "5m"
   max_baseline_points: 60
-  # A signal whose range query fails is skipped for this long instead of
-  # retrying the same expensive work every scan. 0 disables the backoff.
+  # Пропуск упавшего сигнала на указанное время (0 — отключить backoff).
   query_backoff: "10m"
+  # Всплеск отбрасывается, если у счётчиков не было свежего сэмпла в этом окне
+  # (защита от экстраполяции rate() на удалённых подах и недоступных экспортерах).
+  liveness_window: "2m"
   zscore_warn: 3.5
   zscore_crit: 6.0
   ratio_warn: 3.0
   ratio_crit: 5.0
   loki_enabled: true
   loki_namespaces: ["apps", "ingress-nginx", "flux-system"]
-  # Optional mapping of cluster name -> Kafka broker host label for storm root-cause merging.
+  # Опциональное соответствие cluster -> host брокера Kafka для схлопывания шторма в kafka:<host>.
   # kafka_broker_hosts:
   #   production: "kafka-broker-1"
 
-# Opt-in application-error pilot. Built-in defaults remain enabled: false, shadow: true.
-# Shadow findings stay visible in reports but are not pushed or sent to external LLMs.
+# Opt-in проверка прикладных ошибок. Встроенные дефолты: enabled: false, shadow: true.
+# Shadow-находки видны в отчётах, но не отправляются в push и внешние LLM.
 applications:
   enabled: true
   mode: "realtime"
@@ -149,10 +158,6 @@ applications:
   window: "10m"
   max_entries: 1000
   history_retention: "168h"
-  # Provisional shadow-only count threshold; confirm count/duration before enabling push.
-  # No ordinary service-log silence alarm: an empty ERROR query is not lost telemetry.
-  # Receiver/pipeline timestamps attest sampled instrumentation, NOT end-to-end delivery
-  # or successful application processing. Counter values are not liveness signals.
   services:
     - cluster: "production"
       namespace: "apps"
@@ -166,12 +171,10 @@ applications:
         - name: "log_pipeline"
           query: 'min(timestamp(loki_write_sent_entries_total{cluster="production",component_id="loki.write.default"}))'
           max_age: "2m"
-        # Verified deployment name; available replicas do not prove business success.
         - name: "target_process"
           query: 'timestamp(kube_deployment_status_replicas_available{cluster="production",namespace="apps",deployment="api-gateway"}) and (kube_deployment_status_replicas_available{cluster="production",namespace="apps",deployment="api-gateway"} > 0)'
           max_age: "2m"
-      # Exact normalized error type only, after confirming a benign case.
-      # Do not suppress HTTP 500 merely because its message mentions context/NOT_FOUND.
+      # Точный нормализованный тип ошибки после ручной проверки безвредного кейса:
       # exclusions:
       #   - type: "context.canceled"
       #     reason: "Confirmed benign client cancellation for this service; reviewed by owner"
@@ -193,9 +196,7 @@ applications:
 
 # Периодическая сводка: отдельное rich-сообщение на каждый кластер — его
 # инциденты/проверки, агрегат level=error из Loki и AI-разбор OpenRouter.
-# Отправляется независимо от cooldown инцидентов; требует Telegram.
-# include_log_samples передаёт выборку текстов ошибок в OpenRouter (best-effort
-# redaction, отдельный opt-in от openrouter.include_evidence_samples).
+# Требует telegram.bot_token и telegram.chat_id при enabled: true.
 digest:
   enabled: false
   interval: "1h"
@@ -208,8 +209,7 @@ digest:
   samples_per_group: 2
 
 # Единое закреплённое сообщение с текущей ситуацией по деплоям.
-# Редактируется на месте каждые interval; message_id хранится в state_file.
-# В борд попадают только helm/deployment/pod/container находки, без PVC/нод/Kafka.
+# Требует telegram.bot_token и telegram.chat_id при enabled: true.
 deployments:
   enabled: false
   interval: "2m"
@@ -217,10 +217,14 @@ deployments:
   state_file: "" # пусто = agent.state_file + ".deployments.json"
   max_items: 20
 
+# Отслеживание GitOps-коммитов и PostPushDiff-анализ.
+# При enabled: true требуется helm.gitops_repo_url или helm.gitops_repo_path.
 releases:
-  enabled: true
+  enabled: false
   clusters: ["production", "dev"]
   default_apps_namespace: "default"
+  state_file: "" # пусто = agent.state_file + ".releases.json"
+  thread_id: ""
   notify_on_ok: true
   apply_timeout: "5m"
   fast_check_at: "5m"
@@ -228,11 +232,20 @@ releases:
   baseline_start: "35m"
   baseline_end: "5m"
   post_start: "2m"
-  thread_id: ""
+  log_spike_ratio: 3.0
+  log_spike_min_count: 5
+  log_history_retention: "168h"
+  log_max_entries: 1000
+  error_rate_ratio: 2.5
+  error_rate_min_rps: 0.02
+  latency_ratio_pct: 40.0
+  latency_min_delta_ms: 20.0
+  latency_min_rps: 0.05
+  memory_growth_warn_pct: 25.0
+  memory_growth_min_mb: 32.0
 
 notify:
   stdout_format: "text" # text | markdown | json
-  # Chart freshness/deprecation and pin policy findings remain visible in reports.
   include_maintenance: false
   webhook_url: "${ENDMINISTATOR_WEBHOOK_URL}"
   # Совместимость с HTTP alert relay / tgproxy
@@ -241,23 +254,20 @@ notify:
   grafana_annotate_incidents: false
 
 openrouter:
-  enabled: false # Для экспорта контекста LLM явно задайте true; API key не включает интеграцию.
-  # Базовый URL OpenRouter или локального прокси
+  enabled: false # Для экспорта контекста LLM явно задайте true; API key сам по себе не включает интеграцию.
   base_url: "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
   api_key: "${OPENROUTER_API_KEY}"
   # Образцы телеметрии не экспортируются без явного согласия.
-  # Даже при true redaction credentials/PII не гарантирует полной очистки.
+  # Даже при true regex-redaction не гарантирует полной очистки credentials/PII.
   include_evidence_samples: false
-  # Бесплатный роутер OpenRouter по умолчанию (или укажите deepseek/deepseek-v4-flash и т.п.)
   model: "openrouter/free"
   http_referer: "https://github.com/FireAnomaly/deploy-watcher"
   timeout: "60s"
   max_tokens: 4096
 
 telegram:
-  enabled: false # Включится автоматически при задании TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
+  enabled: false # Включится автоматически при задании TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID (или tgproxy_url)
   bot_token: "${TELEGRAM_BOT_TOKEN}"
-  # Базовый URL Telegram Bot API (по умолчанию https://api.telegram.org, можно указать ваш прокси)
   api_url: "${TELEGRAM_API_URL:-https://api.telegram.org}"
   # Опционально: URL внутреннего tgproxy (напр. http://tgproxy:8080/alert) для push-уведомлений
   tgproxy_url: "${TGPROXY_URL}"
@@ -268,7 +278,6 @@ telegram:
     helm: "101"
     degradation: "102"
     connection: "103"
-  # application uses the generic category mapping; no application topic is approved yet.
   # Для bot обязателен allowlist или числовой chat_id; без них запуск запрещён.
   allowed_chat_ids: []
   allow_all_chats: false
