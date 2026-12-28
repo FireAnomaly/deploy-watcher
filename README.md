@@ -4,6 +4,15 @@
 
 Подробная архитектура: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
+## Документация
+
+| Документ | О чём |
+|---|---|
+| [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) | Как устроен конвейер, режимы запуска, детекторы, трекер релизов, борд и дайджесты |
+| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Как подключать Grafana, VM/Prometheus, Loki, Tempo, Pyroscope, GitOps, Helm/OCI, OpenRouter, Telegram, `tgproxy` и Webhook |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Архитектурная схема, модель данных и правила детекции |
+| [`docs/PROVIDERS_DESIGN.md`](docs/PROVIDERS_DESIGN.md) | Проект прослойки провайдеров/адаптеров и реестра внешних драйверов (Proposed) |
+
 ## Реализовано сейчас
 
 1. **Актуальность Helm-чартов и GitOps (`helm`)**:
@@ -52,7 +61,7 @@
    - Деплой-борд (`deployments`, по умолчанию выключен): одно **закреплённое** сообщение, которое редактируется на месте каждые `deployments.interval` (2m). Показывает только helm/deployment/pod/container-находки по кластерам, с метками `maintenance`; message_id хранится в `deployments.state_file`; перед обновлением борд проверяет `getChat.pinned_message`, при снятом закрепе перепинивает существующее сообщение, а удалённое — пересоздаёт и закрепляет заново. PVC, ноды, Kafka и MySQL в борд не входят.
    - Периодическая сводка (`digest`, по умолчанию выключена): раз в `digest.interval` (1h) отправляет **отдельное rich-сообщение на каждый кластер** из `digest.clusters` (по умолчанию `agent.clusters`, то есть production и dev раздельно). В сообщение входят только инциденты/проверки этого кластера, агрегат `level=error` из Loki по тому же кластеру за `digest.lookback`, топ namespace/service и кнопки ack/silence. При включённом OpenRouter добавляется AI-разбор; `digest.include_log_samples: true` показывает в сообщении последние строки ошибок и передаёт их модели (best-effort redaction). Сбой Loki отображается как неизвестность, а не как отсутствие ошибок; первая сводка уходит через один интервал после старта (частые рестарты не множат тяжёлые Loki-запросы).
    - Inline-кнопки под каждым алертом (в watch-контуре бота): `✅ Ack` выключает напоминания до эскалации/повторения инцидента, `🔕 1ч/4ч/24ч` глушит его до срока независимо от эскалации; состояние хранится в state-файле (`acked_revision`, `silenced_until`), нажатая строка кнопок удаляется из сообщения. Callback'и принимаются только из разрешённых чатов.
-   - Интерактивный бот (`bot`): `/check`, `/helm`, `/degradation`, `/connections`, `/applications`, `/status`, `/ask <вопрос>` (через OpenRouter по живому срезу) + опциональный фоновый `watch` (`--watch`).
+   - Интерактивный бот (`bot`): `/check`, `/helm`, `/degradation`, `/connections`, `/applications`, `/status`, `/releases`, `/ask <вопрос>` (через OpenRouter по живому срезу) + опциональный фоновый `watch` (`--watch`).
    - Команды доступны только разрешённым чатам: нужен `allowed_chat_ids`, числовой `chat_id` либо явный `allow_all_chats: true`. Без политики доступа бот отказывается запускаться.
    - Четыре обработчика и очередь из 16 команд; переполнение получает отказ, при остановке очередь не выполняется.
 7. **Прикладные ошибки (`applications`)**:
@@ -83,6 +92,7 @@ go run ./cmd/endministator helm --config config.yaml --gitops-dir ../gitops
 go run ./cmd/endministator degradation --config config.yaml
 go run ./cmd/endministator connections --config config.yaml
 go run ./cmd/endministator applications --config config.example.yaml --format text
+go run ./cmd/endministator releases --config config.yaml
 
 # Непрерывный режим
 go run ./cmd/endministator watch --config config.yaml --interval 2m
